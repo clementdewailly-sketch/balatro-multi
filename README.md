@@ -1,4 +1,4 @@
-# Balatro Multi 0.1.0
+# Balatro Multi 0.2.0
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -13,10 +13,26 @@ build_server.bat             compile le serveur à la main (développement)
 
 ## Règles
 
-Tout le monde joue la même seed avec le Deck rouge. À la fin de chaque Boss Blind, chaque joueur envoie son score.
-Quand tous les joueurs encore en vie ont fini le boss de l'ante, **le plus petit score perd une vie**.
-En équipe, c'est la moyenne de l'équipe qui compte, et les vies sont partagées.
+Tout le monde joue la même seed, chacun avec le deck qu'il a choisi dans le lobby. À la fin de chaque Boss Blind,
+chaque joueur envoie son score. Quand tous les joueurs encore en vie ont fini le boss de l'ante,
+**le plus petit score perd une vie**. En équipe, c'est la moyenne de l'équipe qui compte, et les vies sont partagées.
 Perdre sa run élimine le joueur. Le dernier joueur ou la dernière équipe en vie gagne.
+
+Réglages de l'hôte (visibles par tous, modifiables seulement par lui) :
+- **Mode** : Chacun pour soi ou En équipe
+- **Vies** : de 1 à 9
+- **Difficulté** : multiplie la mise des blinds selon l'ante
+  - Facile : x0,6
+  - Normal : comme le jeu de base
+  - Exponentiel : x1,5 de plus à chaque ante (x17 à l'ante 8)
+  - Factoriel : racine de ante! (x200 à l'ante 8)
+  - Cauchemar : ante! (x40 320 à l'ante 8)
+- **Synchro Boss** : chacun attend que tout le monde soit arrivé avant de lancer le Boss, pour que la partie avance au rythme de tous
+
+Changer un réglage remet tout le monde à « pas prêt ». La partie démarre quand tous les joueurs, hôte compris, sont prêts.
+
+En jeu, le panneau à droite montre en direct ce que fait chaque joueur : ante, blind, score, boutique ou attente du Boss.
+Le bouton « - » le replie, et **TAB** (ou le bouton TAB) ouvre le tableau complet.
 
 ## Publier une version (toi)
 
@@ -25,8 +41,8 @@ Perdre sa run élimine le joueur. Le dernier joueur ou la dernière équipe en v
    `BalatroMulti/main.lua` et `server/src/main.rs` (constante `VERSION`).
 3. Crée et pousse le tag :
    ```
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.2.0
+   git push origin v0.2.0
    ```
 4. GitHub Actions compile le serveur et l'installeur pour les 3 systèmes, puis crée la release avec :
    `BalatroMulti.zip` (le mod avec les serveurs déjà compilés) et `BalatroMulti-Installeur-windows.exe`,

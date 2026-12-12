@@ -164,6 +164,21 @@ end
 
 -- ---------- lignes de joueurs ----------
 
+-- Position du panneau des joueurs en jeu (à droite de l'écran).
+local HUD_ALIGN, HUD_OFFSET = "cri", { x = -0.2, y = -0.4 }
+local HUD_MAX = 5
+
+local function small_button(label, func, colour, w)
+    return C({ UIBox_button({
+        label = { label }, button = func, colour = colour or G.C.L_BLACK,
+        minw = w or 0.6, minh = 0.5, scale = 0.38,
+    }) }, { padding = 0.02 })
+end
+
+local function pill(text, colour, scale, minw)
+    return C({ T(text, scale or 0.36, G.C.WHITE) }, { colour = colour, r = 0.08, minw = minw or 0.5, minh = 0.42, padding = 0.05 })
+end
+
 local function sorted_players(for_scores)
     local list = {}
     for _, p in ipairs(B.state.players) do list[#list + 1] = p end
@@ -179,32 +194,64 @@ local function sorted_players(for_scores)
     return list
 end
 
-local function player_row(p, show_game)
-    local st = B.state
-    local name_colour = (p.id == st.id) and G.C.GOLD or G.C.UI.TEXT_LIGHT
-    local cells = {
-        badge(st.mode == "teams" and team_colour(p.team) or G.C.L_BLACK),
-        C({ T(p.name .. (p.id == st.host and "  (hôte)" or ""), 0.4, name_colour) }, { align = "cl", minw = 3.6, padding = 0.05 }),
-    }
-    if show_game then
-        cells[#cells + 1] = C({ T("Vies " .. tostring(p.lives), 0.38, p.lives > 1 and G.C.GREEN or G.C.RED) }, { minw = 1.2 })
-        cells[#cells + 1] = C({ T("Ante " .. tostring(p.ante), 0.38) }, { minw = 1.2 })
-        cells[#cells + 1] = C({ T("Boss " .. fmt(p.last_score), 0.38, G.C.CHIPS) }, { align = "cl", minw = 2.4 })
-        cells[#cells + 1] = C({ p.alive and T("EN JEU", 0.36, G.C.GREEN) or T("ÉLIMINÉ", 0.36, G.C.RED) }, { minw = 1.4 })
-    else
-        local ready = p.ready or p.id == st.host
-        cells[#cells + 1] = C({ ready and T("PRÊT", 0.38, G.C.GREEN) or T("en attente", 0.36, G.C.UI.TEXT_INACTIVE) }, { minw = 1.6 })
+-- Ce que fait un joueur, en une ligne.
+local function live_text(p)
+    local l = B.state.live[p.id]
+    if not p.alive then return "ÉLIMINÉ", G.C.RED end
+    if not l or not l.phase then return "Ante " .. tostring(p.ante), G.C.UI.TEXT_INACTIVE end
+    local head = "Ante " .. tostring(l.ante) .. " - "
+    if (l.waiting or 0) > 0 then return head .. "attend le Boss", G.C.GOLD end
+    if l.phase == "En combat" then
+        return head .. tostring(l.blind) .. " : " .. fmt(l.chips) .. " / " .. fmt(l.target), G.C.UI.TEXT_LIGHT
     end
-    return R(cells, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK, minw = show_game and 10.5 or 6.5 })
+    if l.blind and l.blind ~= "" then return head .. l.phase .. " (" .. l.blind .. ")", G.C.UI.TEXT_INACTIVE end
+    return head .. l.phase, G.C.UI.TEXT_INACTIVE
 end
 
-local function players_panel(show_game)
+local function name_cell(p, scale, minw)
+    local st = B.state
+    local colour = (p.id == st.id) and G.C.GOLD or G.C.UI.TEXT_LIGHT
+    return C({ T(p.name .. (p.id == st.host and " (hôte)" or ""), scale, colour) }, { align = "cl", minw = minw, padding = 0.04 })
+end
+
+local function team_badge(p)
+    return badge(B.state.mode == "teams" and team_colour(p.team) or G.C.L_BLACK)
+end
+
+local function lobby_row(p)
+    return R({
+        team_badge(p),
+        name_cell(p, 0.4, 3.2),
+        C({ T(B.deck_name(p.deck), 0.32, G.C.UI.TEXT_INACTIVE) }, { align = "cl", minw = 2.6 }),
+        p.ready and pill("PRÊT", G.C.GREEN, 0.34, 1.5) or pill("en attente", G.C.L_BLACK, 0.3, 1.5),
+    }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
+end
+
+local function score_row(p)
+    local l = B.state.live[p.id] or {}
+    local text, colour = live_text(p)
+    return R({
+        team_badge(p),
+        name_cell(p, 0.38, 2.8),
+        pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.34, 0.5),
+        C({ T(text, 0.34, colour) }, { align = "cl", minw = 6.2, padding = 0.05 }),
+        C({ T(l.hands and ("Mains " .. l.hands .. "  Déf. " .. l.discards) or "", 0.3, G.C.CHIPS) }, { minw = 2.4 }),
+        C({ T(l.dollars and ("$" .. fmt(l.dollars)) or "", 0.32, G.C.MONEY or G.C.GOLD) }, { minw = 1.0 }),
+        C({ T("Dernier Boss " .. fmt(p.last_score), 0.3, G.C.UI.TEXT_INACTIVE) }, { align = "cl", minw = 3.2 }),
+    }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
+end
+
+local function list_panel(header, rows, minw)
+    local all = { R({ T(header, 0.38, G.C.GOLD) }, { padding = 0.04 }) }
+    for _, r in ipairs(rows) do all[#all + 1] = R({ r }, { padding = 0.03 }) end
+    if #rows == 0 then all[#all + 1] = R({ T("Personne pour l'instant...", 0.36, G.C.UI.TEXT_INACTIVE) }) end
+    return panel(all, minw)
+end
+
+local function score_table()
     local rows = {}
-    for _, p in ipairs(sorted_players(show_game)) do
-        rows[#rows + 1] = R({ player_row(p, show_game) }, { padding = 0.03 })
-    end
-    if #rows == 0 then rows[1] = R({ T("Personne pour l'instant...", 0.38, G.C.UI.TEXT_INACTIVE) }) end
-    return panel(rows, show_game and 11 or 7)
+    for _, p in ipairs(sorted_players(true)) do rows[#rows + 1] = score_row(p) end
+    return list_panel("JOUEURS  -  le plus petit score au Boss perd une vie", rows, 19)
 end
 
 local function log_rows()
@@ -217,51 +264,88 @@ end
 
 -- ---------- écran : lobby ----------
 
+-- Une ligne de réglage : tout le monde la voit, seul l'hôte a les flèches.
+local function setting_row(label, value, colour, desc, prev_func, next_func)
+    local host = B.is_host()
+    local cells = { C({ T(label, 0.38, G.C.UI.TEXT_INACTIVE) }, { align = "cl", minw = 2.3 }) }
+    if host then cells[#cells + 1] = small_button("<", prev_func) end
+    cells[#cells + 1] = pill(value, colour, 0.38, 2.8)
+    if host then cells[#cells + 1] = small_button(">", next_func) end
+    local rows = { R(cells, { padding = 0.03 }) }
+    if desc then rows[#rows + 1] = R({ T(desc, 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.02 }) end
+    return R({ C(rows) }, { padding = 0.03 })
+end
+
+local function settings_panel()
+    local st = B.state
+    local diff = B.difficulty(st.difficulty)
+    local rows = {
+        R({ T("PARAMÈTRES", 0.38, G.C.GOLD) }, { padding = 0.04 }),
+        setting_row("Mode", st.mode == "teams" and "En équipe" or "Chacun pour soi", G.C.ORANGE, nil,
+            "bmulti_cycle_mode", "bmulti_cycle_mode"),
+        setting_row("Vies", tostring(st.lives), G.C.RED, nil, "bmulti_lives_down", "bmulti_lives_up"),
+        setting_row("Difficulté", diff.name, G.C.PURPLE or G.C.BLUE, diff.desc, "bmulti_diff_prev", "bmulti_diff_next"),
+        setting_row("Synchro Boss", st.sync_boss and "Oui" or "Non", G.C.BLUE,
+            st.sync_boss and "Chacun attend les autres avant le Boss" or "Chacun va à son rythme",
+            "bmulti_toggle_sync", "bmulti_toggle_sync"),
+    }
+    if not B.is_host() then
+        rows[#rows + 1] = R({ T("Seul l'hôte peut modifier les paramètres", 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
+    end
+    return panel(rows, 7.5)
+end
+
 function ui.open_lobby()
     local st = B.state
     if st.id == nil then return end
     local host = B.is_host()
     local me = B.me() or {}
-    local mode_text = st.mode == "teams" and "En équipe" or "Chacun pour soi"
 
-    local contents = { title(st.phase == "in_game" and "PARTIE EN COURS" or "LOBBY") }
-
-    contents[#contents + 1] = R({
-        T("Mode : ", 0.42), T(mode_text, 0.45, G.C.GOLD),
-        T("     Vies : ", 0.42), T(tostring(st.lives), 0.45, G.C.RED),
-    }, { padding = 0.05 })
-
-    contents[#contents + 1] = players_panel(st.phase == "in_game")
-
-    if st.phase == "lobby" then
-        if host then
-            contents[#contents + 1] = R({
-                button("Mode : " .. mode_text, "bmulti_cycle_mode", G.C.ORANGE, 4),
-                button("Vies -", "bmulti_lives_down", G.C.L_BLACK, 1.6),
-                button("Vies +", "bmulti_lives_up", G.C.L_BLACK, 1.6),
-            }, { padding = 0.05 })
-        end
-        local actions = {}
-        if st.mode == "teams" then
-            actions[#actions + 1] = button("Équipe " .. (TEAM_NAMES[me.team] or "?"), "bmulti_cycle_team", team_colour(me.team), 3)
-        end
-        if host then
-            actions[#actions + 1] = button("Lancer la partie", "bmulti_start", G.C.GREEN, 3.6)
-        else
-            actions[#actions + 1] = button(me.ready and "Pas prêt" or "Prêt !", "bmulti_toggle_ready",
-                me.ready and G.C.RED or G.C.GREEN, 3)
-        end
-        contents[#contents + 1] = R(actions, { padding = 0.05 })
-        if host then
-            contents[#contents + 1] = R({
-                T("Tes amis se connectent à : ", 0.32, G.C.UI.TEXT_INACTIVE),
-                T(B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.34, G.C.GOLD),
-            })
-        end
-    else
-        contents[#contents + 1] = R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 })
+    if st.phase == "in_game" then
+        local contents = { title("PARTIE EN COURS"), score_table(),
+            R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 }) }
+        for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
+        return open("lobby", contents, "bmulti_leave")
     end
 
+    local rows, ready_count = {}, 0
+    for _, p in ipairs(sorted_players(false)) do
+        rows[#rows + 1] = lobby_row(p)
+        if p.ready then ready_count = ready_count + 1 end
+    end
+    local total = #st.players
+
+    local actions = {
+        small_button("<", "bmulti_deck_prev", G.C.BLUE),
+        pill(B.deck_name(me.deck or "b_red"), G.C.BLUE, 0.38, 3),
+        small_button(">", "bmulti_deck_next", G.C.BLUE),
+    }
+    if st.mode == "teams" then
+        actions[#actions + 1] = button("Équipe " .. (TEAM_NAMES[me.team] or "?"), "bmulti_cycle_team", team_colour(me.team), 2.8)
+    end
+    actions[#actions + 1] = button(me.ready and "Pas prêt" or "Prêt !", "bmulti_toggle_ready", me.ready and G.C.RED or G.C.GREEN, 2.6)
+    if host then
+        local all_ready = total > 0 and ready_count == total
+        actions[#actions + 1] = button(all_ready and "Lancer la partie" or ("Prêts : " .. ready_count .. "/" .. total),
+            "bmulti_start", all_ready and G.C.GREEN or G.C.L_BLACK, 3.6)
+    end
+
+    local contents = {
+        title("LOBBY"),
+        R({
+            C({ list_panel("JOUEURS  " .. total .. "/8", rows, 8.6) }, { align = "tm" }),
+            C({ settings_panel() }, { align = "tm" }),
+        }, { align = "tm" }),
+        R(actions, { padding = 0.08 }),
+    }
+    if host then
+        contents[#contents + 1] = R({
+            T("Tes amis se connectent à : ", 0.32, G.C.UI.TEXT_INACTIVE),
+            T(B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.34, G.C.GOLD),
+        })
+    else
+        contents[#contents + 1] = R({ T("La partie commence quand l'hôte lance, une fois tout le monde prêt.", 0.3, G.C.UI.TEXT_INACTIVE) })
+    end
     for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
     open("lobby", contents, "bmulti_leave")
 end
@@ -270,14 +354,103 @@ end
 
 function ui.open_scores()
     local st = B.state
+    local diff = B.difficulty(st.difficulty)
     local contents = {
         title("SCORES"),
-        R({ T(st.mode == "teams" and "En équipe" or "Chacun pour soi", 0.4, G.C.GOLD),
-            T("  -  le plus petit score au Boss perd une vie", 0.32, G.C.UI.TEXT_INACTIVE) }),
-        players_panel(true),
+        R({
+            T(st.mode == "teams" and "En équipe" or "Chacun pour soi", 0.4, G.C.GOLD),
+            T("   Difficulté : " .. diff.name, 0.36, G.C.UI.TEXT_LIGHT),
+            T(st.sync_boss and "   Synchro Boss" or "", 0.36, G.C.UI.TEXT_LIGHT),
+        }),
+        score_table(),
     }
     for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
     open("scores", contents)
+end
+
+-- ---------- écran : attente du Boss ----------
+
+function ui.open_waiting()
+    local st = B.state
+    local ante = st.waiting_boss or 0
+    local rows, arrived, total = {}, 0, 0
+    for _, p in ipairs(sorted_players(false)) do
+        if p.alive then
+            total = total + 1
+            local l = st.live[p.id]
+            local here = p.id == st.id or (l and l.waiting == ante) or false
+            if here then arrived = arrived + 1 end
+            local text, colour = live_text(p)
+            rows[#rows + 1] = R({
+                team_badge(p),
+                name_cell(p, 0.4, 3.2),
+                here and pill("ARRIVÉ", G.C.GREEN, 0.34, 1.6) or C({ T(text, 0.32, colour) }, { align = "cl", minw = 5.5 }),
+            }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
+        end
+    end
+    open("waiting", {
+        title("EN ATTENTE DU BOSS"),
+        R({ T("Le Boss de l'ante " .. ante .. " commence quand tout le monde est arrivé.", 0.38) }, { padding = 0.05 }),
+        list_panel(arrived .. " / " .. total .. " joueurs arrivés", rows, 9),
+        R({ button("Patienter en jeu", "bmulti_wait_hide", G.C.ORANGE, 4) }, { padding = 0.08 }),
+        R({ T("Le Boss se lancera tout seul si tu restes sur cet écran.", 0.28, G.C.UI.TEXT_INACTIVE) }),
+    }, "bmulti_wait_hide")
+end
+
+-- ---------- panneau des joueurs en jeu ----------
+
+local hud_timer = 0
+
+function ui.remove_hud()
+    if G.BMULTI_HUD then
+        G.BMULTI_HUD:remove()
+        G.BMULTI_HUD = nil
+    end
+end
+
+function ui.update_hud(dt)
+    local st = B.state
+    local visible = B.net.status == "online" and st.in_game and G.STAGE == G.STAGES.RUN
+    if not visible then
+        if G.BMULTI_HUD then ui.remove_hud() end
+        return
+    end
+    hud_timer = hud_timer - (dt or 0)
+    if G.BMULTI_HUD and (not st.hud_dirty or hud_timer > 0) then return end
+    hud_timer, st.hud_dirty = 0.4, false
+
+    local rows = { R({
+        C({ T("JOUEURS", 0.34, G.C.GOLD) }, { align = "cl", minw = 1.8 }),
+        small_button("TAB", "bmulti_open_scores", G.C.BLUE, 0.9),
+        small_button(st.hud_collapsed and "+" or "-", "bmulti_toggle_hud", G.C.L_BLACK, 0.5),
+    }, { align = "cm" }) }
+    if not st.hud_collapsed then
+        local list = sorted_players(true)
+        for i, p in ipairs(list) do
+            if i > HUD_MAX then break end
+            local text, colour = live_text(p)
+            rows[#rows + 1] = R({
+                team_badge(p),
+                C({
+                    R({ T(p.name, 0.3, p.id == st.id and G.C.GOLD or G.C.UI.TEXT_LIGHT) }, { align = "cl" }),
+                    R({ T(text, 0.24, colour) }, { align = "cl" }),
+                }, { align = "cl", minw = 3.1, padding = 0.03 }),
+                pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.28, 0.4),
+            }, { padding = 0.03, r = 0.06, colour = G.C.L_BLACK })
+        end
+        if #list > HUD_MAX then
+            rows[#rows + 1] = R({ T("+ " .. (#list - HUD_MAX) .. " autres (TAB)", 0.24, G.C.UI.TEXT_INACTIVE) })
+        end
+    end
+
+    ui.remove_hud()
+    local bg = { G.C.BLACK[1], G.C.BLACK[2], G.C.BLACK[3], 0.85 }
+    G.BMULTI_HUD = UIBox({
+        definition = { n = G.UIT.ROOT, config = { align = "cm", colour = G.C.CLEAR }, nodes = {
+            C(rows, { r = 0.1, colour = bg, padding = 0.08, emboss = 0.05 }),
+        } },
+        config = { align = HUD_ALIGN, offset = HUD_OFFSET, major = G.ROOM_ATTACH, bond = "Weak" },
+    })
 end
 
 -- ---------- écran : fin de partie ----------
@@ -287,7 +460,7 @@ function ui.open_end()
     open("end", {
         title("FIN DE PARTIE"),
         R({ T(st.end_text or "", 0.6, G.C.GOLD) }, { padding = 0.15 }),
-        players_panel(true),
+        score_table(),
         R({ button("Retour au lobby", "bmulti_back_to_lobby", G.C.GREEN, 4) }, { padding = 0.1 }),
     }, "bmulti_back_to_lobby")
 end
@@ -369,6 +542,40 @@ G.FUNCS.bmulti_lives_down = function() B.net.send({ type = "set_lives", lives = 
 G.FUNCS.bmulti_lives_up = function() B.net.send({ type = "set_lives", lives = B.state.lives + 1 }) end
 
 G.FUNCS.bmulti_start = function() B.net.send({ type = "start" }) end
+
+local function cycle(list, current, step)
+    local idx = 1
+    for i, item in ipairs(list) do
+        if item.key == current then idx = i end
+    end
+    return list[(idx - 1 + step) % #list + 1].key
+end
+
+G.FUNCS.bmulti_deck_prev = function()
+    local me = B.me()
+    if me then B.net.send({ type = "set_deck", deck = cycle(B.DECKS, me.deck, -1) }) end
+end
+G.FUNCS.bmulti_deck_next = function()
+    local me = B.me()
+    if me then B.net.send({ type = "set_deck", deck = cycle(B.DECKS, me.deck, 1) }) end
+end
+G.FUNCS.bmulti_diff_prev = function()
+    B.net.send({ type = "set_difficulty", difficulty = cycle(B.DIFFICULTIES, B.state.difficulty, -1) })
+end
+G.FUNCS.bmulti_diff_next = function()
+    B.net.send({ type = "set_difficulty", difficulty = cycle(B.DIFFICULTIES, B.state.difficulty, 1) })
+end
+G.FUNCS.bmulti_toggle_sync = function() B.net.send({ type = "set_sync", sync = not B.state.sync_boss }) end
+
+G.FUNCS.bmulti_open_scores = function() ui.open_scores() end
+G.FUNCS.bmulti_toggle_hud = function()
+    B.state.hud_collapsed = not B.state.hud_collapsed
+    B.state.hud_dirty = true
+end
+G.FUNCS.bmulti_wait_hide = function()
+    B.state.pending_select = nil -- le joueur relancera le Boss lui-même
+    G.FUNCS.bmulti_close()
+end
 
 G.FUNCS.bmulti_back_to_lobby = function()
     if G.STAGE == G.STAGES.RUN then

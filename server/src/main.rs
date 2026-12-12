@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,10 +18,51 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 16 * 1024;
+
+/// Decks de base autorisés (clés internes de Balatro).
+const DECKS: &[&str] = &[
+    "b_red", "b_blue", "b_yellow", "b_green", "b_black", "b_magic", "b_nebula", "b_ghost",
+    "b_abandoned", "b_checkered", "b_zodiac", "b_painted", "b_anaglyph", "b_plasma", "b_erratic",
+];
+/// Difficultés : multiplicateur des blinds appliqué par le mod.
+const DIFFICULTIES: &[&str] = &["facile", "normal", "exponentiel", "factoriel", "cauchemar"];
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+
+/// Ce que fait un joueur en ce moment, envoyé par son jeu plusieurs fois par seconde.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+struct Live {
+    ante: u32,
+    phase: String,
+    blind: String,
+    chips: f64,
+    target: f64,
+    hands: i32,
+    discards: i32,
+    dollars: f64,
+    /// Ante du Boss que le joueur attend (0 s'il n'attend pas).
+    waiting: u32,
+}
+
+impl Live {
+    fn sanitize(mut self) -> Self {
+        self.phase = clip(&self.phase, 24);
+        self.blind = clip(&self.blind, 32);
+        for v in [&mut self.chips, &mut self.target, &mut self.dollars] {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        self
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -44,10 +85,15 @@ enum ClientMsg {
     Hello { name: String, version: String },
     SetReady { ready: bool },
     SetTeam { team: u8 },
+    SetDeck { deck: String },
     SetMode { mode: Mode },
     SetLives { lives: i32 },
+    SetDifficulty { difficulty: String },
+    SetSync { sync: bool },
     Start,
     BossResult { ante: u32, score: f64 },
+    BossReady { ante: u32 },
+    Live { live: Live },
     GameOver,
     Ping,
 }
@@ -56,11 +102,13 @@ struct Player {
     id: u32,
     name: String,
     team: u8,
+    deck: String,
     ready: bool,
     lives: i32,
     alive: bool,
     ante: u32,
     last_score: f64,
+    live: Live,
     tx: UnboundedSender<String>,
 }
 
@@ -70,7 +118,13 @@ struct Server {
     next_id: u32,
     mode: Mode,
     lives: i32,
+    difficulty: String,
+    /// Tout le monde s'attend avant chaque Boss.
+    sync_boss: bool,
     phase: Phase,
+    /// ante -> joueurs arrivés devant le Boss
+    boss_ready: BTreeMap<u32, HashSet<u32>>,
+    boss_released: HashSet<u32>,
     /// ante -> (joueur -> score du boss)
     results: BTreeMap<u32, HashMap<u32, f64>>,
     team_lives: BTreeMap<u8, i32>,
@@ -90,7 +144,11 @@ impl Server {
             next_id: 1,
             mode: Mode::Ffa,
             lives: 4,
+            difficulty: "normal".into(),
+            sync_boss: true,
             phase: Phase::Lobby,
+            boss_ready: BTreeMap::new(),
+            boss_released: HashSet::new(),
             results: BTreeMap::new(),
             team_lives: BTreeMap::new(),
             started_units: 0,
@@ -128,8 +186,9 @@ impl Server {
                     Mode::Teams => *self.team_lives.get(&p.team).unwrap_or(&p.lives),
                 };
                 json!({
-                    "id": p.id, "name": p.name, "team": p.team, "ready": p.ready,
+                    "id": p.id, "name": p.name, "team": p.team, "deck": p.deck, "ready": p.ready,
                     "lives": lives, "alive": p.alive, "ante": p.ante, "last_score": p.last_score,
+                    "live": p.live,
                 })
             })
             .collect();
@@ -143,6 +202,8 @@ impl Server {
             "phase": self.phase,
             "mode": self.mode,
             "lives": self.lives,
+            "difficulty": self.difficulty,
+            "sync_boss": self.sync_boss,
             "host": self.host,
             "players": players,
             "teams": teams,
@@ -217,7 +278,10 @@ impl Server {
         let team = self.smallest_team();
         self.players.insert(
             id,
-            Player { id, name: clean.clone(), team, ready: false, lives: 0, alive: false, ante: 0, last_score: 0.0, tx },
+            Player {
+                id, name: clean.clone(), team, deck: "b_red".into(), ready: false,
+                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), tx,
+            },
         );
         if self.host.is_none() {
             self.host = Some(id);
@@ -266,6 +330,16 @@ impl Server {
                 if self.phase == Phase::Lobby && (1..=MAX_TEAMS).contains(&team) {
                     if let Some(p) = self.players.get_mut(&id) {
                         p.team = team;
+                        p.ready = false;
+                    }
+                    self.sync();
+                }
+            }
+            ClientMsg::SetDeck { deck } => {
+                if self.phase == Phase::Lobby && DECKS.contains(&deck.as_str()) {
+                    if let Some(p) = self.players.get_mut(&id) {
+                        p.deck = deck;
+                        p.ready = false;
                     }
                     self.sync();
                 }
@@ -281,14 +355,30 @@ impl Server {
                         p.team = if i % 2 == 0 { 1 } else { 2 };
                     }
                 }
-                self.sync();
+                self.settings_changed();
             }
             ClientMsg::SetLives { lives } => {
                 if !is_host || self.phase != Phase::Lobby {
                     return err(self, "Seul l'hôte peut changer les vies.");
                 }
                 self.lives = lives.clamp(1, 9);
-                self.sync();
+                self.settings_changed();
+            }
+            ClientMsg::SetDifficulty { difficulty } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer la difficulté.");
+                }
+                if DIFFICULTIES.contains(&difficulty.as_str()) {
+                    self.difficulty = difficulty;
+                    self.settings_changed();
+                }
+            }
+            ClientMsg::SetSync { sync } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer la synchronisation.");
+                }
+                self.sync_boss = sync;
+                self.settings_changed();
             }
             ClientMsg::Start => {
                 if !is_host {
@@ -313,6 +403,26 @@ impl Server {
                 self.results.entry(ante).or_default().insert(id, score);
                 self.after_change();
                 self.sync();
+            }
+            ClientMsg::BossReady { ante } => {
+                if self.phase != Phase::InGame || !self.players.get(&id).map(|p| p.alive).unwrap_or(false) {
+                    return;
+                }
+                if !self.sync_boss || self.boss_released.contains(&ante) {
+                    return self.send_to(id, &json!({"type": "boss_go", "ante": ante}));
+                }
+                self.boss_ready.entry(ante).or_default().insert(id);
+                self.check_boss_barriers();
+            }
+            ClientMsg::Live { live } => {
+                if self.phase != Phase::InGame {
+                    return;
+                }
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.live = live.sanitize();
+                    let msg = json!({"type": "live", "id": id, "live": p.live});
+                    self.broadcast(&msg);
+                }
             }
             ClientMsg::GameOver => {
                 if self.phase != Phase::InGame {
@@ -351,7 +461,7 @@ impl Server {
         if self.players.len() < min {
             return Err("Il faut au moins 2 joueurs.".into());
         }
-        if self.players.values().any(|p| Some(p.id) != self.host && !p.ready) {
+        if self.players.values().any(|p| !p.ready) {
             return Err("Tout le monde n'est pas prêt.".into());
         }
         if self.mode == Mode::Teams && !self.allow_solo {
@@ -362,12 +472,15 @@ impl Server {
         }
         self.team_lives.clear();
         self.results.clear();
+        self.boss_ready.clear();
+        self.boss_released.clear();
         let lives = self.lives;
         for p in self.players.values_mut() {
             p.lives = lives;
             p.alive = true;
             p.ante = 1;
             p.last_score = 0.0;
+            p.live = Live::default();
         }
         if self.mode == Mode::Teams {
             let teams: Vec<u8> = self.players.values().map(|p| p.team).collect();
@@ -379,15 +492,47 @@ impl Server {
         self.phase = Phase::InGame;
         let seed = make_seed();
         log!("[partie] lancement, seed {seed}, mode {:?}", self.mode);
-        self.broadcast(&json!({"type": "start", "seed": seed, "mode": self.mode, "lives": lives}));
+        self.broadcast(&json!({
+            "type": "start", "seed": seed, "mode": self.mode, "lives": lives,
+            "difficulty": self.difficulty, "sync_boss": self.sync_boss,
+        }));
         self.sync();
         Ok(())
+    }
+
+    /// Un réglage de l'hôte a changé : chacun doit revalider "prêt".
+    fn settings_changed(&mut self) {
+        for p in self.players.values_mut() {
+            p.ready = false;
+        }
+        self.sync();
     }
 
     /// Appelé après chaque résultat, défaite ou déconnexion.
     fn after_change(&mut self) {
         self.resolve_antes();
+        self.check_boss_barriers();
         self.check_winner();
+    }
+
+    /// Le Boss d'une ante démarre quand tous les joueurs encore en vie sont arrivés devant.
+    fn check_boss_barriers(&mut self) {
+        if self.phase != Phase::InGame {
+            return;
+        }
+        let alive: Vec<u32> = self.players.values().filter(|p| p.alive).map(|p| p.id).collect();
+        let ready: Vec<u32> = self
+            .boss_ready
+            .iter()
+            .filter(|(_, arrived)| alive.iter().all(|id| arrived.contains(id)))
+            .map(|(ante, _)| *ante)
+            .collect();
+        for ante in ready {
+            self.boss_ready.remove(&ante);
+            self.boss_released.insert(ante);
+            log!("[partie] tout le monde est prêt pour le Boss de l'ante {ante}");
+            self.broadcast(&json!({"type": "boss_go", "ante": ante}));
+        }
     }
 
     /// Compare les scores des boss, ante par ante, dès que tous les joueurs encore en vie ont joué.
@@ -481,6 +626,8 @@ impl Server {
         self.broadcast(&json!({"type": "game_end", "text": text, "winner_id": winner_id, "winner_team": winner_team}));
         self.phase = Phase::Lobby;
         self.results.clear();
+        self.boss_ready.clear();
+        self.boss_released.clear();
         for p in self.players.values_mut() {
             p.ready = false;
         }

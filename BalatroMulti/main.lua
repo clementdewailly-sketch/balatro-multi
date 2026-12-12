@@ -1,7 +1,7 @@
 -- Balatro Multi : point d'entrée du mod.
 -- (On utilise BMULTI et pas MP pour ne pas entrer en conflit avec le mod Balatro Multiplayer.)
 BMULTI = BMULTI or {}
-BMULTI.VERSION = "0.1.0"
+BMULTI.VERSION = "0.2.0"
 BMULTI.mod = SMODS.current_mod
 BMULTI.cfg = SMODS.current_mod.config
 
