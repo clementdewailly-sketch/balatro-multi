@@ -326,7 +326,7 @@ local function on_message(msg)
     if t == "!connected" then
         net.send({ type = "hello", name = B.player_name(), version = B.VERSION })
     elseif t == "!error" then
-        ui.open_menu("Connexion impossible (" .. tostring(msg.message) .. ")")
+        ui.open_menu("Connexion impossible (" .. tostring(msg.message) .. ") : vérifie l'adresse et que l'hôte est dans son lobby.")
     elseif t == "!closed" then
         local was_in_game = st.in_game
         B.leave()
@@ -341,6 +341,7 @@ local function on_message(msg)
     elseif t == "state" then
         st.phase, st.mode, st.lives, st.host = msg.phase, msg.mode, msg.lives, msg.host
         st.difficulty, st.sync_boss = msg.difficulty or "normal", msg.sync_boss ~= false
+        st.public_addr, st.tunnel = msg.public_addr, msg.tunnel
         st.players, st.teams = msg.players or {}, msg.teams or {}
         for _, p in ipairs(st.players) do
             if p.live and p.live.phase and p.live.phase ~= "" then st.live[p.id] = p.live end

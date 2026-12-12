@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -18,7 +18,7 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.3.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 16 * 1024;
@@ -130,6 +130,9 @@ struct Server {
     team_lives: BTreeMap<u8, i32>,
     started_units: usize,
     allow_solo: bool,
+    /// Adresse Internet à partager (tunnel), quand elle est prête.
+    public_addr: Option<String>,
+    tunnel: bool,
 }
 
 /// Identifiant d'une "unité" qui gagne ou perd des vies :
@@ -153,6 +156,8 @@ impl Server {
             team_lives: BTreeMap::new(),
             started_units: 0,
             allow_solo,
+            public_addr: None,
+            tunnel: false,
         }
     }
 
@@ -205,6 +210,8 @@ impl Server {
             "difficulty": self.difficulty,
             "sync_boss": self.sync_boss,
             "host": self.host,
+            "public_addr": self.public_addr,
+            "tunnel": self.tunnel,
             "players": players,
             "teams": teams,
         })
@@ -718,12 +725,38 @@ async fn handle_conn(stream: TcpStream, server: Arc<Mutex<Server>>, exit_when_em
     let _ = writer.await;
 }
 
+/// Ouvre un tunnel vers un serveur bore (bore.pub par défaut) : le lobby devient joignable
+/// depuis Internet sans ouvrir de port sur la box. Se reconnecte tout seul s'il tombe.
+async fn run_tunnel(port: u16, host: String, server: Arc<Mutex<Server>>) {
+    loop {
+        match bore_cli::client::Client::new("127.0.0.1", port, &host, 0, None).await {
+            Ok(client) => {
+                let addr = format!("{host}:{}", client.remote_port());
+                log!("Adresse Internet à partager : {addr}");
+                {
+                    let mut s = server.lock().unwrap();
+                    s.public_addr = Some(addr);
+                    s.sync();
+                }
+                let _ = client.listen().await;
+                log!("[réseau] tunnel Internet perdu, reconnexion...");
+                let mut s = server.lock().unwrap();
+                s.public_addr = None;
+                s.sync();
+            }
+            Err(e) => log!("[réseau] tunnel Internet indisponible ({e}), nouvel essai dans 15 s"),
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut port: u16 = 7777;
     let mut allow_solo = false;
     let mut exit_when_empty = false;
+    let mut tunnel_host = Some("bore.pub".to_string());
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -733,6 +766,11 @@ async fn main() {
             }
             "--allow-solo" => allow_solo = true,
             "--exit-when-empty" => exit_when_empty = true,
+            "--no-tunnel" => tunnel_host = None,
+            "--tunnel-host" => {
+                i += 1;
+                tunnel_host = args.get(i).cloned();
+            }
             other => log!("Option inconnue : {other}"),
         }
         i += 1;
@@ -751,6 +789,10 @@ async fn main() {
     }
 
     let server = Arc::new(Mutex::new(Server::new(allow_solo)));
+    if let Some(host) = tunnel_host {
+        server.lock().unwrap().tunnel = true;
+        tokio::spawn(run_tunnel(port, host, server.clone()));
+    }
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {

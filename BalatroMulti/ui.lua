@@ -114,9 +114,10 @@ function ui.open_host(err)
     local rows = {
         R({ T("Le serveur va se lancer sur ton PC.", 0.38) }, { padding = 0.04 }),
         R({ T("Port :", 0.4), C({ input("bmulti_port", "port", "7777", 2, 5) }, { padding = 0.05 }) }, { padding = 0.04 }),
-        R({ T("Tes amis se connectent à : ", 0.38), T(ip .. ":" .. tostring(B.cfg.port), 0.42, G.C.GOLD) }, { padding = 0.04 }),
-        R({ T("Par Internet : Radmin VPN, ZeroTier, Tailscale,", 0.3, G.C.UI.TEXT_INACTIVE) }),
-        R({ T("ou ouvre ce port (TCP) sur ta box.", 0.3, G.C.UI.TEXT_INACTIVE) }),
+        R({ T("Une adresse Internet est créée automatiquement :", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("tu pourras la copier dans le lobby et l'envoyer à tes amis.", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("Pas besoin d'ouvrir de port sur ta box.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.04 }),
+        R({ T("Même Wi-Fi seulement : ", 0.3, G.C.UI.TEXT_INACTIVE), T(ip .. ":" .. tostring(B.cfg.port), 0.32, G.C.UI.TEXT_LIGHT) }),
     }
     local contents = {
         title("HÉBERGER"),
@@ -136,7 +137,8 @@ end
 
 function ui.open_join(err)
     local rows = {
-        R({ T("Adresse IP de l'hôte", 0.4) }, { padding = 0.04 }),
+        R({ T("Adresse donnée par l'hôte", 0.4) }, { padding = 0.04 }),
+        R({ T("Copie-la, puis clique sur Coller (exemple : bore.pub:41234)", 0.3, G.C.UI.TEXT_INACTIVE) }),
         R({
             C({ input("bmulti_ip", "ip", "IP", 4.5, 40) }, { padding = 0.05 }),
             button("Coller", "bmulti_paste_ip", G.C.ORANGE, 1.6),
@@ -348,6 +350,21 @@ local function settings_panel()
     return panel(rows, 7.5)
 end
 
+-- Adresse Internet du lobby, visible par tous pour inviter d'autres joueurs.
+local function address_row()
+    local st = B.state
+    if st.public_addr then
+        return R({
+            T("Adresse à partager : ", 0.38, G.C.UI.TEXT_LIGHT),
+            pill(st.public_addr, G.C.GREEN, 0.42, 3.6),
+            small_button("Copier", "bmulti_copy_addr", G.C.ORANGE, 1.4),
+        }, { padding = 0.06 })
+    elseif st.tunnel then
+        return R({ T("Création de l'adresse Internet...", 0.34, G.C.GOLD) }, { padding = 0.06 })
+    end
+    return R({ T("Adresse Internet désactivée : jeu en réseau local seulement.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
+end
+
 function ui.open_lobby()
     local st = B.state
     if st.id == nil then return end
@@ -389,12 +406,13 @@ function ui.open_lobby()
     }
     if host then
         contents[#contents + 1] = R({
-            T("Tes amis se connectent à : ", 0.32, G.C.UI.TEXT_INACTIVE),
-            T(B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.34, G.C.GOLD),
+            T("Même Wi-Fi : ", 0.28, G.C.UI.TEXT_INACTIVE),
+            T(B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.28, G.C.UI.TEXT_INACTIVE),
         })
     else
         contents[#contents + 1] = R({ T("La partie commence quand l'hôte lance, une fois tout le monde prêt.", 0.3, G.C.UI.TEXT_INACTIVE) })
     end
+    contents[#contents + 1] = address_row()
     for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
     open("lobby", contents, "bmulti_leave")
 end
@@ -587,10 +605,21 @@ G.FUNCS.bmulti_paste_ip = function()
     ui.open_join()
 end
 
+G.FUNCS.bmulti_copy_addr = function()
+    if B.state.public_addr then
+        love.system.setClipboardText(B.state.public_addr)
+        B.notify("Adresse copiée : envoie-la à tes amis !", "info")
+        ui.open_lobby()
+    end
+end
+
 G.FUNCS.bmulti_join_start = function()
+    -- On accepte aussi "adresse:port" tapé directement dans le champ.
+    local host, p = tostring(B.cfg.ip or ""):match("^%s*([%w%.%-]+):(%d+)%s*$")
+    if host then B.cfg.ip, B.cfg.port = host, p end
     local port = valid_port()
     if not port then return ui.open_join("Port invalide (1 à 65535).") end
-    if not B.cfg.ip or B.cfg.ip == "" then return ui.open_join("Entre l'adresse IP de l'hôte.") end
+    if not B.cfg.ip or B.cfg.ip == "" then return ui.open_join("Colle l'adresse donnée par l'hôte.") end
     B.connect(B.cfg.ip, port, 1)
 end
 
