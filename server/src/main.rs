@@ -3,13 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use igd_next::aio::tokio::{search_gateway, Tokio};
-use igd_next::aio::Gateway;
-use igd_next::{PortMappingProtocol, SearchOptions};
+mod p2p;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -22,7 +21,7 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.3.1";
+const VERSION: &str = "0.4.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 16 * 1024;
@@ -134,10 +133,9 @@ struct Server {
     team_lives: BTreeMap<u8, i32>,
     started_units: usize,
     allow_solo: bool,
-    /// Adresse Internet à partager, quand elle est prête.
-    public_addr: Option<String>,
-    tunnel: bool,
-    /// État de l'accès Internet : searching | upnp | tunnel | failed | off
+    /// Code du salon pair-à-pair à partager, quand il est prêt.
+    salon: Option<String>,
+    /// État de l'accès Internet : searching | online | failed | off
     net_state: String,
     /// Explication lisible de l'état (pourquoi ça échoue, par exemple).
     net_detail: String,
@@ -164,8 +162,7 @@ impl Server {
             team_lives: BTreeMap::new(),
             started_units: 0,
             allow_solo,
-            public_addr: None,
-            tunnel: false,
+            salon: None,
             net_state: "off".into(),
             net_detail: String::new(),
         }
@@ -220,8 +217,7 @@ impl Server {
             "difficulty": self.difficulty,
             "sync_boss": self.sync_boss,
             "host": self.host,
-            "public_addr": self.public_addr,
-            "tunnel": self.tunnel,
+            "salon": self.salon,
             "net_state": self.net_state,
             "net_detail": self.net_detail,
             "players": players,
@@ -732,123 +728,19 @@ async fn handle_conn(stream: TcpStream, server: Arc<Mutex<Server>>, exit_when_em
     };
     if exit_when_empty && empty {
         log!("Plus personne dans le lobby, arrêt du serveur.");
-        close_port().await;
         std::process::exit(0);
     }
     drop(tx);
     let _ = writer.await;
 }
 
-fn set_net(server: &Arc<Mutex<Server>>, state: &str, detail: String, addr: Option<String>) {
+fn set_net(server: &Arc<Mutex<Server>>, state: &str, detail: String, salon: Option<String>) {
     log!("[réseau] {detail}");
     let mut s = server.lock().unwrap();
     s.net_state = state.into();
     s.net_detail = detail;
-    s.public_addr = addr;
+    s.salon = salon;
     s.sync();
-}
-
-/// Adresse privée ou partagée par l'opérateur (CGNAT) : injoignable depuis Internet.
-fn is_unreachable(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-    }
-}
-
-/// Adresse de ce PC sur le réseau de la box.
-fn local_ip_towards(gateway: SocketAddr) -> Option<IpAddr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect(gateway).ok()?;
-    sock.local_addr().ok().map(|a| a.ip())
-}
-
-/// Port ouvert sur la box, gardé pour le libérer en quittant.
-static MAPPING: std::sync::OnceLock<tokio::sync::Mutex<Option<(Gateway<Tokio>, u16)>>> = std::sync::OnceLock::new();
-
-const LEASE: u32 = 3600;
-
-/// Demande à la box (UPnP) d'ouvrir le port vers ce PC. Renvoie l'adresse publique.
-async fn open_port_upnp(port: u16, ssdp: Option<SocketAddr>) -> Result<(String, Gateway<Tokio>, u16), String> {
-    let mut opts = SearchOptions::default();
-    opts.timeout = Some(Duration::from_secs(5));
-    if let Some(addr) = ssdp {
-        // Mode test : fausse box locale, qu'on autorise explicitement.
-        opts.broadcast_address = addr;
-        opts.allowed_gateway_ips = vec![addr.ip()];
-    }
-    let gw = search_gateway(opts)
-        .await
-        .map_err(|_| "aucune box ne répond à l'ouverture automatique (UPnP désactivé ?)".to_string())?;
-    let ext_ip = gw.get_external_ip().await.map_err(|e| format!("la box ne donne pas son adresse ({e})"))?;
-    if is_unreachable(ext_ip) {
-        return Err(format!("ta connexion a une adresse partagée par l'opérateur ({ext_ip}), l'ouverture de port ne peut pas marcher"));
-    }
-    let local_ip = local_ip_towards(gw.addr).ok_or("adresse locale introuvable")?;
-    let mut last = String::new();
-    for ext in port..port.saturating_add(5) {
-        match gw.add_port(PortMappingProtocol::TCP, ext, SocketAddr::new(local_ip, port), LEASE, "Balatro Multi").await {
-            Ok(()) => return Ok((format!("{ext_ip}:{ext}"), gw, ext)),
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(format!("la box refuse d'ouvrir le port ({last})"))
-}
-
-/// Libère le port ouvert sur la box (au mieux, en 2 secondes max).
-async fn close_port() {
-    if let Some(lock) = MAPPING.get() {
-        if let Some((gw, ext)) = lock.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), gw.remove_port(PortMappingProtocol::TCP, ext)).await;
-        }
-    }
-}
-
-/// Rend le lobby joignable depuis Internet : d'abord en ouvrant le port sur la box (UPnP),
-/// sinon par un relais bore. L'état est affiché dans le lobby.
-async fn run_network(port: u16, tunnel_host: Option<String>, ssdp: Option<SocketAddr>, server: Arc<Mutex<Server>>) {
-    set_net(&server, "searching", "Ouverture automatique du port sur ta box...".into(), None);
-    let upnp_err = match open_port_upnp(port, ssdp).await {
-        Ok((addr, gw, ext)) => {
-            set_net(&server, "upnp", format!("Port ouvert sur ta box : {addr}"), Some(addr.clone()));
-            let local = local_ip_towards(gw.addr);
-            *MAPPING.get_or_init(|| tokio::sync::Mutex::new(None)).lock().await = Some((gw.clone(), ext));
-            // Renouvelle l'ouverture avant la fin du bail.
-            loop {
-                tokio::time::sleep(Duration::from_secs(LEASE as u64 / 2)).await;
-                let Some(ip) = local else { break };
-                if let Err(e) = gw.add_port(PortMappingProtocol::TCP, ext, SocketAddr::new(ip, port), LEASE, "Balatro Multi").await {
-                    log!("[réseau] renouvellement du port refusé : {e}");
-                }
-            }
-            return;
-        }
-        Err(e) => e,
-    };
-    let Some(host) = tunnel_host else {
-        set_net(&server, "failed", format!("Accès Internet impossible : {upnp_err}."), None);
-        return;
-    };
-    loop {
-        match bore_cli::client::Client::new("127.0.0.1", port, &host, 0, None).await {
-            Ok(client) => {
-                let addr = format!("{host}:{}", client.remote_port());
-                set_net(&server, "tunnel", format!("Relais Internet actif : {addr}"), Some(addr));
-                let _ = client.listen().await;
-            }
-            Err(_) => set_net(
-                &server,
-                "failed",
-                format!("Accès Internet impossible : {upnp_err}, et le relais {host} ne répond pas."),
-                None,
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    }
 }
 
 #[tokio::main]
@@ -857,9 +749,11 @@ async fn main() {
     let mut port: u16 = 7777;
     let mut allow_solo = false;
     let mut exit_when_empty = false;
-    let mut tunnel_host = Some("bore.pub".to_string());
-    let mut upnp = true;
-    let mut ssdp: Option<SocketAddr> = None;
+    let mut salon = true;
+    let mut p2p_test = false;
+    let mut join: Option<String> = None;
+    let mut listen: u16 = 47790;
+    let mut direct: Option<SocketAddr> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -869,19 +763,32 @@ async fn main() {
             }
             "--allow-solo" => allow_solo = true,
             "--exit-when-empty" => exit_when_empty = true,
-            "--no-tunnel" => tunnel_host = None,
-            "--no-upnp" => upnp = false,
-            "--upnp-ssdp" => {
+            "--no-salon" => salon = false,
+            "--p2p-test" => p2p_test = true,
+            "--join" => {
                 i += 1;
-                ssdp = args.get(i).and_then(|a| a.parse().ok());
+                join = args.get(i).cloned();
             }
-            "--tunnel-host" => {
+            "--listen" => {
                 i += 1;
-                tunnel_host = args.get(i).cloned();
+                listen = args.get(i).and_then(|p| p.parse().ok()).unwrap_or(listen);
+            }
+            "--direct" => {
+                i += 1;
+                direct = args.get(i).and_then(|a| a.parse().ok());
             }
             other => log!("Option inconnue : {other}"),
         }
         i += 1;
+    }
+
+    // Mode ami : simple pont entre le jeu (127.0.0.1) et le salon de l'hôte.
+    if let Some(code) = join {
+        let Some(code) = p2p::normalize(&code) else {
+            log!("Code de salon invalide.");
+            std::process::exit(1);
+        };
+        return p2p::join(code, listen, direct).await;
     }
 
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
@@ -897,15 +804,17 @@ async fn main() {
     }
 
     let server = Arc::new(Mutex::new(Server::new(allow_solo)));
-    if upnp || tunnel_host.is_some() {
-        server.lock().unwrap().tunnel = true;
-        let host = tunnel_host;
-        if upnp {
-            tokio::spawn(run_network(port, host, ssdp, server.clone()));
-        } else {
-            // Relais seulement (utile pour les tests).
-            tokio::spawn(run_network(port, host, Some("127.0.0.1:9".parse().unwrap()), server.clone()));
-        }
+    if salon {
+        let code = p2p::new_code();
+        let srv = server.clone();
+        set_net(&server, "searching", "Ouverture du salon sur le réseau pair-à-pair...".into(), None);
+        tokio::spawn(p2p::host(code.clone(), port, p2p_test, move |res| match res {
+            Ok(info) => {
+                log!("Code du salon : {} ({info})", p2p::pretty(&code));
+                set_net(&srv, "online", "Salon ouvert".into(), Some(p2p::pretty(&code)));
+            }
+            Err(e) => set_net(&srv, "failed", format!("Salon impossible à ouvrir : {e}."), None),
+        }));
     }
     loop {
         match listener.accept().await {

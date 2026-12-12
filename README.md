@@ -1,4 +1,4 @@
-# Balatro Multi 0.3.1
+# Balatro Multi 0.4.0
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -71,16 +71,16 @@ Si Balatro n'est pas trouvé, colle le chemin de son dossier
 - Dans le lobby, l'hôte choisit le mode et le nombre de vies, puis lance quand tout le monde est prêt.
 - En jeu, **TAB** affiche le tableau des scores.
 
-**Par Internet**, rien à configurer dans la plupart des cas. Le serveur demande à la box de l'hôte d'ouvrir le port
-tout seul (UPnP, activé par défaut sur la plupart des box), puis affiche l'adresse publique dans le lobby, par exemple
-`82.64.12.34:7777`. L'hôte clique sur **Copier** et l'envoie, ses amis la collent dans **Rejoindre**.
-Si Windows demande l'autorisation pour le serveur, il faut cliquer sur **Autoriser**.
+**Par Internet**, rien à configurer. Comme Lumen TeX, la connexion est pair-à-pair, avec un **code de salon** :
+- l'hôte clique sur **Héberger**, et le lobby affiche un code du genre `NHA6-HPBE-3BPN-JKVY`, avec un bouton **Copier** ;
+- ses amis collent ce code dans **Rejoindre**, et c'est tout.
 
-Si la box refuse (UPnP désactivé) ou si l'opérateur partage l'adresse IP entre plusieurs clients (CGNAT), le serveur
-essaie le relais public [bore](https://github.com/ekzhang/bore) (`bore.pub`). Le lobby explique ce qui bloque.
-Si rien ne marche, il reste deux solutions :
-- un VPN de jeu gratuit comme Radmin VPN : tout le monde rejoint le même réseau, et les amis utilisent l'IP Radmin de l'hôte ;
-- ouvrir à la main le port TCP 7777 sur la box, vers le PC de l'hôte.
+Sous le capot, [iroh](https://github.com/n0-computer/iroh) relie les PC directement en perçant les box. Quand c'est
+impossible, il passe par des relais publics sur le port HTTPS (443), donc rien à ouvrir sur la box et pas de souci
+d'adresse IP partagée. Côté ami, le mod lance un petit pont local (`bmulti-server --join CODE`), qui s'arrête tout seul
+à la déconnexion. Si Windows demande l'autorisation pour `bmulti-server`, il faut cliquer sur **Autoriser**.
+
+Sur le même Wi-Fi, l'adresse IP de l'hôte marche aussi dans **Rejoindre**.
 
 **Tester seul** : dans Héberger, active « Mode test 1 joueur ».
 
@@ -88,7 +88,7 @@ Si rien ne marche, il reste deux solutions :
 
 - Compiler : `cargo build --release` (le workspace contient le serveur et l'installeur)
 - Tests : `cargo test`
-- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-upnp`, `--no-tunnel`, `--tunnel-host HOTE`)
+- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-salon`). Pont vers un salon : `bmulti-server --join CODE --listen 47790`
 - Protocole : TCP, un objet JSON par ligne, avec un champ `type`.
   - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_mode`, `set_lives`, `start`, `boss_result`, `game_over`
   - Serveur → jeu : `welcome`, `state`, `start`, `event`, `eliminated`, `game_end`, `error`

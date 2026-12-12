@@ -136,13 +136,13 @@ end
 
 -- ---------- connexion ----------
 
-function B.connect(ip, port, retries)
+function B.connect(ip, port, retries, label)
     B.cfg.name = B.player_name()
     B.save_config()
     st.log = {}
     st.players = {}
     st.id = nil
-    ui.open_connecting(ip, port)
+    ui.open_connecting(label or (tostring(ip) .. ":" .. tostring(port)))
     net.connect(ip, port, retries)
 end
 
@@ -152,24 +152,49 @@ function B.leave()
     st.in_game = false
 end
 
--- Lance l'exécutable du serveur rangé dans le dossier bin/ du mod.
-function B.launch_server(port, solo)
+-- Lance l'exécutable rangé dans le dossier bin/ du mod (serveur ou pont vers un salon).
+local function launch(args, title, minimized)
     local os_name = love.system.getOS()
     local win = os_name == "Windows"
     local file = win and "bmulti-server.exe" or (os_name == "OS X" and "bmulti-server-macos" or "bmulti-server-linux")
     local exe = B.mod.path .. "bin/" .. file
     local f = io.open(exe, "rb")
     if not f then
-        return false, "Serveur introuvable (" .. file .. "). Réinstalle le mod avec l'installeur."
+        return false, "Programme introuvable (" .. file .. "). Réinstalle le mod avec l'installeur."
     end
     f:close()
-    local args = " --port " .. tostring(port) .. " --exit-when-empty" .. (solo and " --allow-solo" or "")
     if win then
         exe = exe:gsub("/", "\\")
-        os.execute('start "Balatro Multi - serveur" "' .. exe .. '"' .. args)
+        os.execute('start "' .. title .. '" ' .. (minimized and "/MIN " or "") .. '"' .. exe .. '" ' .. args)
     else
-        os.execute('"' .. exe .. '"' .. args .. " > /dev/null 2>&1 &")
+        os.execute('"' .. exe .. '" ' .. args .. " > /dev/null 2>&1 &")
     end
+    return true
+end
+
+function B.launch_server(port, solo)
+    return launch("--port " .. tostring(port) .. " --exit-when-empty" .. (solo and " --allow-solo" or ""),
+        "Balatro Multi - serveur", false)
+end
+
+-- Code de salon : 16 caractères, tirets, espaces et minuscules acceptés.
+local CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+function B.salon_code(text)
+    local code = tostring(text or ""):upper():gsub("[^%w]", "")
+    if #code ~= 16 then return nil end
+    for i = 1, 16 do
+        if not CODE_ALPHABET:find(code:sub(i, i), 1, true) then return nil end
+    end
+    return code
+end
+
+B.JOIN_PORT = 47790
+
+-- Ami : lance un petit pont local vers le salon de l'hôte, puis le jeu s'y connecte.
+function B.join_salon(code)
+    local ok, err = launch("--join " .. code .. " --listen " .. B.JOIN_PORT, "Balatro Multi - connexion", true)
+    if not ok then return false, err end
+    B.connect("127.0.0.1", B.JOIN_PORT, 15, "salon " .. code:sub(1, 4) .. "-" .. code:sub(5, 8) .. "-" .. code:sub(9, 12) .. "-" .. code:sub(13, 16))
     return true
 end
 
@@ -341,7 +366,7 @@ local function on_message(msg)
     elseif t == "state" then
         st.phase, st.mode, st.lives, st.host = msg.phase, msg.mode, msg.lives, msg.host
         st.difficulty, st.sync_boss = msg.difficulty or "normal", msg.sync_boss ~= false
-        st.public_addr, st.tunnel = msg.public_addr, msg.tunnel
+        st.salon = msg.salon
         st.net_state, st.net_detail = msg.net_state, msg.net_detail or ""
         st.players, st.teams = msg.players or {}, msg.teams or {}
         for _, p in ipairs(st.players) do

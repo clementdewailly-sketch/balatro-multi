@@ -114,8 +114,8 @@ function ui.open_host(err)
     local rows = {
         R({ T("Le serveur va se lancer sur ton PC.", 0.38) }, { padding = 0.04 }),
         R({ T("Port :", 0.4), C({ input("bmulti_port", "port", "7777", 2, 5) }, { padding = 0.05 }) }, { padding = 0.04 }),
-        R({ T("Le port est ouvert automatiquement sur ta box :", 0.36, G.C.GREEN) }, { padding = 0.02 }),
-        R({ T("tu pourras copier l'adresse dans le lobby et l'envoyer à tes amis.", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("Un code de salon est créé automatiquement :", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("copie-le dans le lobby et envoie-le à tes amis. Rien à ouvrir sur la box.", 0.36, G.C.GREEN) }, { padding = 0.02 }),
         R({ T("Si Windows demande l'autorisation pour le serveur, clique sur Autoriser.", 0.3, G.C.GOLD) }, { padding = 0.04 }),
         R({ T("Même Wi-Fi seulement : ", 0.3, G.C.UI.TEXT_INACTIVE), T(ip .. ":" .. tostring(B.cfg.port), 0.32, G.C.UI.TEXT_LIGHT) }),
     }
@@ -137,10 +137,11 @@ end
 
 function ui.open_join(err)
     local rows = {
-        R({ T("Adresse donnée par l'hôte", 0.4) }, { padding = 0.04 }),
-        R({ T("Copie-la, puis clique sur Coller (exemple : bore.pub:41234)", 0.3, G.C.UI.TEXT_INACTIVE) }),
+        R({ T("Code du salon donné par l'hôte", 0.4) }, { padding = 0.04 }),
+        R({ T("Copie-le, puis clique sur Coller (exemple : NHA6-HPBE-3BPN-JKVY)", 0.3, G.C.UI.TEXT_INACTIVE) }),
+        R({ T("Même Wi-Fi : l'adresse IP de l'hôte marche aussi.", 0.28, G.C.UI.TEXT_INACTIVE) }),
         R({
-            C({ input("bmulti_ip", "ip", "IP", 4.5, 40) }, { padding = 0.05 }),
+            C({ input("bmulti_ip", "ip", "Code ou IP", 5.5, 40) }, { padding = 0.05 }),
             button("Coller", "bmulti_paste_ip", G.C.ORANGE, 1.6),
         }, { padding = 0.04 }),
         R({ T("Port :", 0.4), C({ input("bmulti_port", "port", "7777", 2, 5) }, { padding = 0.05 }) }, { padding = 0.04 }),
@@ -156,10 +157,10 @@ end
 
 -- ---------- écran : connexion en cours ----------
 
-function ui.open_connecting(ip, port)
+function ui.open_connecting(label)
     open("connecting", {
         title("CONNEXION"),
-        panel({ R({ T("Connexion à " .. tostring(ip) .. ":" .. tostring(port) .. "...", 0.42) }, { padding = 0.1 }) }),
+        panel({ R({ T("Connexion au " .. tostring(label) .. "...", 0.42) }, { padding = 0.1 }) }),
         R({ button("Annuler", "bmulti_leave", G.C.RED) }, { padding = 0.1 }),
     }, "bmulti_leave")
 end
@@ -350,18 +351,17 @@ local function settings_panel()
     return panel(rows, 7.5)
 end
 
--- Adresse Internet du lobby, visible par tous pour inviter d'autres joueurs.
+-- Code du salon, visible par tous pour inviter d'autres joueurs.
 local function address_row()
     local st = B.state
-    if st.public_addr then
-        local how = st.net_state == "upnp" and "port ouvert sur la box de l'hôte" or "par un relais Internet"
+    if st.salon then
         return R({ C({
             R({
-                T("Adresse à partager : ", 0.38, G.C.UI.TEXT_LIGHT),
-                pill(st.public_addr, G.C.GREEN, 0.42, 3.6),
+                T("Code du salon : ", 0.4, G.C.UI.TEXT_LIGHT),
+                pill(st.salon, G.C.GREEN, 0.45, 4.6),
                 small_button("Copier", "bmulti_copy_addr", G.C.ORANGE, 1.4),
             }),
-            R({ T("(" .. how .. ")", 0.26, G.C.UI.TEXT_INACTIVE) }),
+            R({ T("Tes amis collent ce code dans Rejoindre. Rien à ouvrir sur la box.", 0.26, G.C.UI.TEXT_INACTIVE) }),
         }) }, { padding = 0.06 })
     end
     if st.net_state == "failed" then
@@ -370,16 +370,16 @@ local function address_row()
             rows[#rows + 1] = R({ T(line, 0.3, G.C.RED) })
         end
         local help = B.is_host()
-            and { "Solution : installe Radmin VPN (gratuit) avec tes amis, rejoignez le même réseau,",
-                  "puis donne-leur ton IP Radmin. Ou ouvre le port " .. tostring(B.cfg.port) .. " (TCP) sur ta box vers ce PC." }
-            or { "L'hôte n'a pas pu créer d'adresse Internet. Demande-lui de vérifier son lobby." }
+            and { "Vérifie ta connexion Internet et que le pare-feu laisse passer bmulti-server.",
+                  "Le salon s'ouvrira tout seul dès que le réseau répond." }
+            or { "L'hôte n'a pas pu ouvrir son salon. Demande-lui de vérifier son lobby." }
         for _, line in ipairs(help) do rows[#rows + 1] = R({ T(line, 0.28, G.C.UI.TEXT_LIGHT) }) end
         return R({ C(rows, { r = 0.1, colour = G.C.L_BLACK, padding = 0.08 }) }, { padding = 0.06 })
     end
-    if st.tunnel then
-        return R({ T(st.net_detail ~= "" and st.net_detail or "Création de l'adresse Internet...", 0.34, G.C.GOLD) }, { padding = 0.06 })
+    if st.net_state == "searching" then
+        return R({ T("Ouverture du salon...", 0.34, G.C.GOLD) }, { padding = 0.06 })
     end
-    return R({ T("Adresse Internet désactivée : jeu en réseau local seulement.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
+    return R({ T("Salon désactivé : jeu en réseau local seulement.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
 end
 
 function ui.open_lobby()
@@ -615,6 +615,10 @@ end
 
 G.FUNCS.bmulti_paste_ip = function()
     local clip = love.system.getClipboardText() or ""
+    if B.salon_code(clip) then
+        B.cfg.ip = clip:match("^%s*(.-)%s*$")
+        return ui.open_join()
+    end
     local ip, port = clip:match("^%s*([%w%.%-]+):(%d+)")
     ip = ip or clip:match("^%s*([%w%.%-]+)")
     if ip then B.cfg.ip = ip end
@@ -623,20 +627,28 @@ G.FUNCS.bmulti_paste_ip = function()
 end
 
 G.FUNCS.bmulti_copy_addr = function()
-    if B.state.public_addr then
-        love.system.setClipboardText(B.state.public_addr)
-        B.notify("Adresse copiée : envoie-la à tes amis !", "info")
+    if B.state.salon then
+        love.system.setClipboardText(B.state.salon)
+        B.notify("Code copié : envoie-le à tes amis !", "info")
         ui.open_lobby()
     end
 end
 
 G.FUNCS.bmulti_join_start = function()
-    -- On accepte aussi "adresse:port" tapé directement dans le champ.
+    local code = B.salon_code(B.cfg.ip)
+    if code then
+        B.cfg.name = B.player_name()
+        B.save_config()
+        local ok, err = B.join_salon(code)
+        if not ok then ui.open_join(err) end
+        return
+    end
+    -- Sinon : adresse IP directe (même Wi-Fi ou VPN), "adresse:port" accepté d'un bloc.
     local host, p = tostring(B.cfg.ip or ""):match("^%s*([%w%.%-]+):(%d+)%s*$")
     if host then B.cfg.ip, B.cfg.port = host, p end
     local port = valid_port()
     if not port then return ui.open_join("Port invalide (1 à 65535).") end
-    if not B.cfg.ip or B.cfg.ip == "" then return ui.open_join("Colle l'adresse donnée par l'hôte.") end
+    if not B.cfg.ip or B.cfg.ip == "" then return ui.open_join("Colle le code du salon donné par l'hôte.") end
     B.connect(B.cfg.ip, port, 1)
 end
 
