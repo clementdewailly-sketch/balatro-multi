@@ -114,9 +114,9 @@ function ui.open_host(err)
     local rows = {
         R({ T("Le serveur va se lancer sur ton PC.", 0.38) }, { padding = 0.04 }),
         R({ T("Port :", 0.4), C({ input("bmulti_port", "port", "7777", 2, 5) }, { padding = 0.05 }) }, { padding = 0.04 }),
-        R({ T("Une adresse Internet est créée automatiquement :", 0.36, G.C.GREEN) }, { padding = 0.02 }),
-        R({ T("tu pourras la copier dans le lobby et l'envoyer à tes amis.", 0.36, G.C.GREEN) }, { padding = 0.02 }),
-        R({ T("Pas besoin d'ouvrir de port sur ta box.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.04 }),
+        R({ T("Le port est ouvert automatiquement sur ta box :", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("tu pourras copier l'adresse dans le lobby et l'envoyer à tes amis.", 0.36, G.C.GREEN) }, { padding = 0.02 }),
+        R({ T("Si Windows demande l'autorisation pour le serveur, clique sur Autoriser.", 0.3, G.C.GOLD) }, { padding = 0.04 }),
         R({ T("Même Wi-Fi seulement : ", 0.3, G.C.UI.TEXT_INACTIVE), T(ip .. ":" .. tostring(B.cfg.port), 0.32, G.C.UI.TEXT_LIGHT) }),
     }
     local contents = {
@@ -354,13 +354,30 @@ end
 local function address_row()
     local st = B.state
     if st.public_addr then
-        return R({
-            T("Adresse à partager : ", 0.38, G.C.UI.TEXT_LIGHT),
-            pill(st.public_addr, G.C.GREEN, 0.42, 3.6),
-            small_button("Copier", "bmulti_copy_addr", G.C.ORANGE, 1.4),
-        }, { padding = 0.06 })
-    elseif st.tunnel then
-        return R({ T("Création de l'adresse Internet...", 0.34, G.C.GOLD) }, { padding = 0.06 })
+        local how = st.net_state == "upnp" and "port ouvert sur la box de l'hôte" or "par un relais Internet"
+        return R({ C({
+            R({
+                T("Adresse à partager : ", 0.38, G.C.UI.TEXT_LIGHT),
+                pill(st.public_addr, G.C.GREEN, 0.42, 3.6),
+                small_button("Copier", "bmulti_copy_addr", G.C.ORANGE, 1.4),
+            }),
+            R({ T("(" .. how .. ")", 0.26, G.C.UI.TEXT_INACTIVE) }),
+        }) }, { padding = 0.06 })
+    end
+    if st.net_state == "failed" then
+        local rows = {}
+        for _, line in ipairs(wrap(st.net_detail or "", 13, 0.3)) do
+            rows[#rows + 1] = R({ T(line, 0.3, G.C.RED) })
+        end
+        local help = B.is_host()
+            and { "Solution : installe Radmin VPN (gratuit) avec tes amis, rejoignez le même réseau,",
+                  "puis donne-leur ton IP Radmin. Ou ouvre le port " .. tostring(B.cfg.port) .. " (TCP) sur ta box vers ce PC." }
+            or { "L'hôte n'a pas pu créer d'adresse Internet. Demande-lui de vérifier son lobby." }
+        for _, line in ipairs(help) do rows[#rows + 1] = R({ T(line, 0.28, G.C.UI.TEXT_LIGHT) }) end
+        return R({ C(rows, { r = 0.1, colour = G.C.L_BLACK, padding = 0.08 }) }, { padding = 0.06 })
+    end
+    if st.tunnel then
+        return R({ T(st.net_detail ~= "" and st.net_detail or "Création de l'adresse Internet...", 0.34, G.C.GOLD) }, { padding = 0.06 })
     end
     return R({ T("Adresse Internet désactivée : jeu en réseau local seulement.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
 end

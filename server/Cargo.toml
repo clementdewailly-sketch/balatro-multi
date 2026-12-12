@@ -8,3 +8,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bore-cli = "0.6"
+igd-next = { version = "0.18.0", features = ["aio_tokio"] }

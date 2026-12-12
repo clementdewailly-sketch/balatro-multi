@@ -342,6 +342,7 @@ local function on_message(msg)
         st.phase, st.mode, st.lives, st.host = msg.phase, msg.mode, msg.lives, msg.host
         st.difficulty, st.sync_boss = msg.difficulty or "normal", msg.sync_boss ~= false
         st.public_addr, st.tunnel = msg.public_addr, msg.tunnel
+        st.net_state, st.net_detail = msg.net_state, msg.net_detail or ""
         st.players, st.teams = msg.players or {}, msg.teams or {}
         for _, p in ipairs(st.players) do
             if p.live and p.live.phase and p.live.phase ~= "" then st.live[p.id] = p.live end

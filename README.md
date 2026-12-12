@@ -1,4 +1,4 @@
-# Balatro Multi 0.3.0
+# Balatro Multi 0.3.1
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -71,11 +71,16 @@ Si Balatro n'est pas trouvé, colle le chemin de son dossier
 - Dans le lobby, l'hôte choisit le mode et le nombre de vies, puis lance quand tout le monde est prêt.
 - En jeu, **TAB** affiche le tableau des scores.
 
-**Par Internet**, rien à configurer : le serveur crée tout seul une adresse publique grâce au tunnel
-[bore](https://github.com/ekzhang/bore) (serveur public `bore.pub`, gratuit, sans compte). Elle s'affiche dans le lobby,
-par exemple `bore.pub:41234`. L'hôte clique sur **Copier** et l'envoie, ses amis la collent dans **Rejoindre**.
-L'adresse change à chaque partie hébergée. Si bore.pub est indisponible, le serveur réessaie toutes les 15 secondes.
-En dernier recours, un VPN de jeu (Radmin VPN, ZeroTier, Tailscale) ou l'ouverture du port TCP 7777 sur la box marchent toujours.
+**Par Internet**, rien à configurer dans la plupart des cas. Le serveur demande à la box de l'hôte d'ouvrir le port
+tout seul (UPnP, activé par défaut sur la plupart des box), puis affiche l'adresse publique dans le lobby, par exemple
+`82.64.12.34:7777`. L'hôte clique sur **Copier** et l'envoie, ses amis la collent dans **Rejoindre**.
+Si Windows demande l'autorisation pour le serveur, il faut cliquer sur **Autoriser**.
+
+Si la box refuse (UPnP désactivé) ou si l'opérateur partage l'adresse IP entre plusieurs clients (CGNAT), le serveur
+essaie le relais public [bore](https://github.com/ekzhang/bore) (`bore.pub`). Le lobby explique ce qui bloque.
+Si rien ne marche, il reste deux solutions :
+- un VPN de jeu gratuit comme Radmin VPN : tout le monde rejoint le même réseau, et les amis utilisent l'IP Radmin de l'hôte ;
+- ouvrir à la main le port TCP 7777 sur la box, vers le PC de l'hôte.
 
 **Tester seul** : dans Héberger, active « Mode test 1 joueur ».
 
@@ -83,7 +88,7 @@ En dernier recours, un VPN de jeu (Radmin VPN, ZeroTier, Tailscale) ou l'ouvertu
 
 - Compiler : `cargo build --release` (le workspace contient le serveur et l'installeur)
 - Tests : `cargo test`
-- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-tunnel`, `--tunnel-host HOTE`)
+- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-upnp`, `--no-tunnel`, `--tunnel-host HOTE`)
 - Protocole : TCP, un objet JSON par ligne, avec un champ `type`.
   - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_mode`, `set_lives`, `start`, `boss_result`, `game_over`
   - Serveur → jeu : `welcome`, `state`, `start`, `event`, `eliminated`, `game_end`, `error`
