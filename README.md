@@ -34,23 +34,18 @@ Changer un réglage remet tout le monde à « pas prêt ». La partie démarre q
 En jeu, le panneau à droite montre en direct ce que fait chaque joueur : ante, blind, score, boutique ou attente du Boss.
 Le bouton « - » le replie, et **TAB** (ou le bouton TAB) ouvre le tableau complet.
 
-## Publier une version (toi)
+## Publier une version
 
-1. Crée un dépôt GitHub (par exemple `balatro-multi`) et pousse tout ce dossier dedans.
-2. Mets le même numéro de version à trois endroits : `BalatroMulti/BalatroMulti.json`,
+C'est automatique. Pour sortir une nouvelle version :
+1. Mets le même numéro de version à trois endroits : `BalatroMulti/BalatroMulti.json`,
    `BalatroMulti/main.lua` et `server/src/main.rs` (constante `VERSION`).
-3. Crée et pousse le tag :
-   ```
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-4. GitHub Actions compile le serveur et l'installeur pour les 3 systèmes, puis crée la release avec :
-   `BalatroMulti.zip` (le mod avec les serveurs déjà compilés) et `BalatroMulti-Installeur-windows.exe`,
-   `-macos`, `-linux`.
+2. Envoie sur `main`.
+
+GitHub Actions voit qu'il n'existe pas encore de release pour ce numéro : il compile le serveur et l'installeur
+pour Windows, Mac et Linux, crée le tag `vX.Y.Z` et publie la release avec `BalatroMulti.zip` et les installeurs.
+Si le numéro n'a pas changé, il ne fait rien. Tes amis n'ont qu'à cliquer sur **Mettre à jour** dans l'installeur.
 
 L'installeur sait tout seul dans quel dépôt chercher les mises à jour : GitHub le lui indique au moment de la compilation.
-Pour une nouvelle version, change les numéros, pousse un nouveau tag (`v0.2.0`), et tes amis n'ont qu'à cliquer
-sur **Mettre à jour**.
 
 ## Installer (les joueurs)
 

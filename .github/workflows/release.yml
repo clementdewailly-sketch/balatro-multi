@@ -1,16 +1,50 @@
-# Publie une version : pousse un tag (ex : git tag v0.1.0 && git push origin v0.1.0).
-# Compile le serveur et l'installeur pour Windows, Linux et Mac, puis crée la release GitHub.
+# Publie une version toute seule : à chaque envoi sur main, si le numéro de version de
+# BalatroMulti/BalatroMulti.json n'a pas encore de release, tout est compilé et publié.
+# Pour publier : change la version (BalatroMulti.json, main.lua, server/src/main.rs) et envoie sur main.
 name: Publier une version
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lire la version et vérifier qu'elle est partout la même
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MOD=$(jq -r .version BalatroMulti/BalatroMulti.json)
+          LUA=$(grep -oP 'VERSION = "\K[^"]+' BalatroMulti/main.lua)
+          SRV=$(grep -oP 'const VERSION: &str = "\K[^"]+' server/src/main.rs)
+          echo "mod=$MOD  lua=$LUA  serveur=$SRV"
+          if [ "$MOD" != "$LUA" ] || [ "$MOD" != "$SRV" ]; then
+            echo "::error::Mets la même version dans BalatroMulti.json, main.lua et server/src/main.rs"
+            exit 1
+          fi
+          echo "version=$MOD" >> "$GITHUB_OUTPUT"
+          if gh release view "v$MOD" -R "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "La release v$MOD existe déjà : rien à publier."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nouvelle version v$MOD : on compile et on publie."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
     strategy:
       matrix:
         include:
@@ -61,22 +95,10 @@ jobs:
           path: out/*
 
   release:
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Vérifier que les versions correspondent au tag
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          MOD=$(jq -r .version BalatroMulti/BalatroMulti.json)
-          LUA=$(grep -oP 'VERSION = "\K[^"]+' BalatroMulti/main.lua)
-          SRV=$(grep -oP 'const VERSION: &str = "\K[^"]+' server/src/main.rs)
-          echo "tag=$TAG  mod=$MOD  lua=$LUA  serveur=$SRV"
-          if [ "$TAG" != "$MOD" ] || [ "$TAG" != "$LUA" ] || [ "$TAG" != "$SRV" ]; then
-            echo "::error::Mets la même version dans BalatroMulti.json, main.lua et server/src/main.rs que dans le tag"
-            exit 1
-          fi
 
       - uses: actions/download-artifact@v4
         with:
@@ -92,6 +114,9 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.check.outputs.version }}
+          name: Balatro Multi ${{ needs.check.outputs.version }}
+          target_commitish: ${{ github.sha }}
           files: |
             BalatroMulti.zip
             dl/BalatroMulti-Installeur-*
