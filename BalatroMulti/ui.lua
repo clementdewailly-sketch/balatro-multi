@@ -32,10 +32,12 @@ local function C(nodes, cfg)
     return { n = G.UIT.C, config = cfg, nodes = nodes }
 end
 
+local refreshing = false -- vrai quand on met à jour un écran déjà ouvert
+
 local function title(text)
     return R({ { n = G.UIT.O, config = { object = DynaText({
-        string = { text }, colours = { G.C.WHITE }, shadow = true, bump = true,
-        scale = 0.75, pop_in = 0.1, silent = true,
+        string = { text }, colours = { G.C.WHITE }, shadow = true, bump = not refreshing,
+        scale = 0.75, pop_in = (not refreshing) and 0.1 or nil, silent = true,
     }) } } }, { padding = 0.1 })
 end
 
@@ -61,11 +63,30 @@ local function badge(colour)
     return C({}, { minw = 0.28, minh = 0.42, r = 0.06, colour = colour })
 end
 
+-- Ouvre un écran. Si c'est le même écran qu'avant, on remplace son contenu en place :
+-- G.FUNCS.overlay_menu fait trembler tout l'écran et glisser la fenêtre à chaque appel,
+-- et empile un niveau de focus qu'une seule fermeture ne retire pas.
 local function open(name, contents, back)
-    ui.current = name
-    G.FUNCS.overlay_menu({
-        definition = create_UIBox_generic_options({ back_func = back or "bmulti_close", contents = contents }),
-    })
+    local definition = create_UIBox_generic_options({ back_func = back or "bmulti_close", contents = contents })
+    if ui.current == name and G.OVERLAY_MENU then
+        G.OVERLAY_MENU:remove()
+        G.OVERLAY_MENU = UIBox({
+            definition = definition,
+            config = { align = "cm", offset = { x = 0, y = 0 }, major = G.ROOM_ATTACH, bond = "Weak" },
+        })
+        G.OVERLAY_MENU:align_to_major()
+    else
+        ui.current = name
+        G.FUNCS.overlay_menu({ definition = definition })
+    end
+end
+
+-- Construit l'écran en mode "mise à jour" (titre sans animation d'apparition).
+function ui.refresh(fn)
+    refreshing = true
+    local ok, err = pcall(fn)
+    refreshing = false
+    if not ok then error(err) end
 end
 
 -- ---------- bouton du menu principal ----------
@@ -214,7 +235,7 @@ local function sorted_players(for_scores)
             if a.lives ~= b.lives then return a.lives > b.lives end
             if a.ante ~= b.ante then return a.ante > b.ante end
         end
-        if B.state.mode == "teams" and a.team ~= b.team then return a.team < b.team end
+        if B.state.mode ~= "ffa" and a.team ~= b.team then return a.team < b.team end
         return a.id < b.id
     end)
     return list
@@ -241,7 +262,7 @@ local function name_cell(p, scale, minw)
 end
 
 local function team_badge(p)
-    return badge(B.state.mode == "teams" and team_colour(p.team) or G.C.L_BLACK)
+    return badge(B.state.mode ~= "ffa" and team_colour(p.team) or G.C.L_BLACK)
 end
 
 local function lobby_row(p)
@@ -280,10 +301,11 @@ local function score_table()
     return list_panel("JOUEURS  -  le plus petit score au Boss perd une vie", rows, 19)
 end
 
+-- Les 3 derniers événements, coupés pour que la fenêtre ne s'élargisse jamais.
 local function log_rows()
-    local rows = {}
-    for _, line in ipairs(B.state.log) do
-        rows[#rows + 1] = R({ T(line, 0.3, G.C.UI.TEXT_INACTIVE) })
+    local rows, log = {}, B.state.log
+    for i = math.max(#log - 2, 1), #log do
+        rows[#rows + 1] = R({ T(fit(log[i], 12, 0.3), 0.3, G.C.UI.TEXT_INACTIVE) })
     end
     return rows
 end
@@ -337,7 +359,7 @@ local function settings_panel()
     local diff = B.difficulty(st.difficulty)
     local rows = {
         R({ T("PARAMÈTRES", 0.38, G.C.GOLD) }, { padding = 0.04 }),
-        setting_row("Mode", st.mode == "teams" and "En équipe" or "Chacun pour soi", G.C.ORANGE, nil,
+        setting_row("Mode", B.mode_name(st.mode), G.C.ORANGE, B.mode_desc(st.mode),
             "bmulti_cycle_mode", "bmulti_cycle_mode"),
         setting_row("Vies", tostring(st.lives), G.C.RED, nil, "bmulti_lives_down", "bmulti_lives_up"),
         setting_row("Difficulté", diff.name, G.C.PURPLE or G.C.BLUE, diff.desc, "bmulti_diff_prev", "bmulti_diff_next"),
@@ -389,8 +411,14 @@ function ui.open_lobby()
     local me = B.me() or {}
 
     if st.phase == "in_game" then
-        local contents = { title("PARTIE EN COURS"), score_table(),
-            R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 }) }
+        local contents = { title("PARTIE EN COURS"), score_table() }
+        if st.resume_pending then
+            -- Revenu après une déconnexion, depuis le menu principal.
+            contents[#contents + 1] = R({ T("Ta place t'attend : ferme cette fenêtre et clique sur Continuer pour reprendre ta run.", 0.32, G.C.GOLD) }, { padding = 0.05 })
+            contents[#contents + 1] = R({ button("Abandonner ma partie", "bmulti_forfeit", G.C.RED, 4) }, { padding = 0.05 })
+        else
+            contents[#contents + 1] = R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 })
+        end
         for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
         return open("lobby", contents, "bmulti_leave")
     end
@@ -403,7 +431,7 @@ function ui.open_lobby()
     local total = #st.players
 
     local actions = {}
-    if st.mode == "teams" then
+    if st.mode ~= "ffa" then
         actions[#actions + 1] = button("Équipe " .. (TEAM_NAMES[me.team] or "?"), "bmulti_cycle_team", team_colour(me.team), 2.8)
     end
     actions[#actions + 1] = button(me.ready and "Pas prêt" or "Prêt !", "bmulti_toggle_ready", me.ready and G.C.RED or G.C.GREEN, 2.6)
@@ -442,7 +470,7 @@ function ui.open_scores()
     local contents = {
         title("SCORES"),
         R({
-            T(st.mode == "teams" and "En équipe" or "Chacun pour soi", 0.4, G.C.GOLD),
+            T(B.mode_name(st.mode), 0.4, G.C.GOLD),
             T("   Difficulté : " .. diff.name, 0.36, G.C.UI.TEXT_LIGHT),
             T(st.sync_boss and "   Synchro Boss" or "", 0.36, G.C.UI.TEXT_LIGHT),
         }),
@@ -481,6 +509,31 @@ function ui.open_waiting()
     }, "bmulti_wait_hide")
 end
 
+-- ---------- écran : Coop, attente du total de l'équipe ----------
+
+function ui.open_team_wait()
+    local st = B.state
+    local me = B.me() or {}
+    local rows = {}
+    for _, p in ipairs(sorted_players(false)) do
+        if p.alive and p.team == me.team then
+            local text, colour = live_text(p)
+            rows[#rows + 1] = R({
+                team_badge(p),
+                name_cell(p, 0.4, 3.2),
+                C({ T(fit(text, 5.5, 0.32), 0.32, colour) }, { align = "cl", minw = 5.5 }),
+            }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
+        end
+    end
+    open("team_wait", {
+        title("SCORE D'ÉQUIPE"),
+        R({ T("Tu n'as pas battu le Boss seul : on additionne les scores de ton équipe.", 0.36) }, { padding = 0.05 }),
+        list_panel("TON ÉQUIPE", rows, 9),
+        R({ T("Le résultat tombe dès que toute l'équipe a fini son Boss.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 }),
+        R({ button("Patienter en jeu", "bmulti_close", G.C.ORANGE, 4) }, { padding = 0.08 }),
+    })
+end
+
 -- ---------- panneau des joueurs en jeu ----------
 
 local hud_timer = 0
@@ -507,6 +560,15 @@ local function hud_definition(n_players, width)
         small_button("TAB", "bmulti_open_scores", G.C.BLUE, 0.8),
         small_button(st.hud_collapsed and "+" or "-", "bmulti_toggle_hud", G.C.L_BLACK, 0.5),
     }, { align = "cm" }) }
+    -- Actions importantes en haut du panneau.
+    if st.connection_lost then
+        rows[#rows + 1] = R({ T("Connexion perdue", 0.28, G.C.RED) })
+        rows[#rows + 1] = R({ small_button("Reconnecter", "bmulti_reconnect", G.C.RED, inner) })
+    elseif st.boss_launchable then
+        rows[#rows + 1] = R({ small_button("LANCER LE BOSS", "bmulti_launch_boss", G.C.RED, inner) })
+    elseif st.waiting_boss and not st.boss_auto then
+        rows[#rows + 1] = R({ T("Boss : en attente des autres...", 0.26, G.C.GOLD) })
+    end
     if st.flash then
         local lines = {}
         for _, line in ipairs(wrap(st.flash.text, inner - 0.2, 0.26)) do
@@ -539,7 +601,8 @@ end
 
 function ui.update_hud(dt)
     local st = B.state
-    local visible = B.net.status == "online" and st.in_game and G.STAGE == G.STAGES.RUN
+    local visible = st.in_game and G.STAGE == G.STAGES.RUN
+        and (B.net.status == "online" or st.connection_lost)
     if not visible then
         if G.BMULTI_HUD then ui.remove_hud() end
         return
@@ -668,7 +731,8 @@ G.FUNCS.bmulti_cycle_team = function()
 end
 
 G.FUNCS.bmulti_cycle_mode = function()
-    B.net.send({ type = "set_mode", mode = B.state.mode == "ffa" and "teams" or "ffa" })
+    local next_mode = { ffa = "teams", teams = "coop", coop = "ffa" }
+    B.net.send({ type = "set_mode", mode = next_mode[B.state.mode] or "ffa" })
 end
 
 G.FUNCS.bmulti_lives_down = function() B.net.send({ type = "set_lives", lives = B.state.lives - 1 }) end
@@ -706,9 +770,18 @@ G.FUNCS.bmulti_toggle_hud = function()
     B.state.hud_dirty = true
 end
 G.FUNCS.bmulti_wait_hide = function()
-    B.state.pending_select = nil -- le joueur relancera le Boss lui-même
+    B.state.boss_auto = false -- le joueur relancera le Boss lui-même (bouton du panneau)
+    B.state.hud_dirty = true
     G.FUNCS.bmulti_close()
 end
+
+G.FUNCS.bmulti_launch_boss = function() B.launch_boss() end
+G.FUNCS.bmulti_forfeit = function()
+    B.state.resume_pending = false
+    B.net.send({ type = "game_over" })
+    ui.refresh(ui.open_lobby)
+end
+G.FUNCS.bmulti_reconnect = function() B.reconnect() end
 
 G.FUNCS.bmulti_back_to_lobby = function()
     if G.STAGE == G.STAGES.RUN then

@@ -99,7 +99,9 @@ function net.poll(handler)
             return
         end
     end
-    local line = outbox:pop()
+    -- On garde le canal en main : le handler peut couper la connexion (outbox = nil) en cours de route.
+    local box = outbox
+    local line = box:pop()
     while line do
         if line == "!CONNECTED" then
             net.status = "online"
@@ -116,7 +118,8 @@ function net.poll(handler)
             local ok, msg = pcall(json.decode, line)
             if ok and type(msg) == "table" then handler(msg) end
         end
-        line = outbox:pop()
+        if outbox ~= box then return end -- connexion coupée ou remplacée pendant le traitement
+        line = box:pop()
     end
 end
 

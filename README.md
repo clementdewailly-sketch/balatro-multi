@@ -1,4 +1,4 @@
-# Balatro Multi 0.4.0
+# Balatro Multi 0.5.0
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -13,10 +13,19 @@ build_server.bat             compile le serveur à la main (développement)
 
 ## Règles
 
-Tout le monde joue la même seed, chacun avec le deck qu'il a choisi dans le lobby. À la fin de chaque Boss Blind,
-chaque joueur envoie son score. Quand tous les joueurs encore en vie ont fini le boss de l'ante,
-**le plus petit score perd une vie**. En équipe, c'est la moyenne de l'équipe qui compte, et les vies sont partagées.
-Perdre sa run élimine le joueur. Le dernier joueur ou la dernière équipe en vie gagne.
+Tout le monde joue la même seed, chacun avec le deck qu'il a choisi dans le lobby.
+- **Rater un blind** coûte une vie au lieu de finir la partie (sans récompense pour ce blind). On n'est éliminé qu'en
+  perdant sa dernière vie. Mr. Bones sauve toujours sans coûter de vie.
+- **Chacun pour soi** : quand tous les joueurs ont fini le Boss d'une ante, le plus petit score perd une vie.
+- **En équipe** : pareil, mais c'est la moyenne de l'équipe qui compte, et les vies sont partagées.
+- **Coop** : les scores de l'équipe s'additionnent. Si tu rates le Boss seul, le jeu attend que toute ton équipe ait
+  fini : si le total dépasse la mise du Boss, la manche est gagnée pour tout le monde. Par défaut, tout le monde est
+  dans la même équipe (contre le jeu), mais on peut aussi faire plusieurs équipes Coop.
+- Le dernier joueur ou la dernière équipe en vie gagne.
+
+**Déconnexion** : un joueur qui perd la connexion garde sa place pendant 3 minutes. En pleine run, le panneau affiche
+un bouton **Reconnecter**. Depuis le menu, il suffit de rejoindre avec le même pseudo, puis de cliquer sur
+**Continuer**. Pendant son absence, il ne bloque personne.
 
 Réglages de l'hôte (visibles par tous, modifiables seulement par lui) :
 - **Mode** : Chacun pour soi ou En équipe
@@ -88,10 +97,10 @@ Sur le même Wi-Fi, l'adresse IP de l'hôte marche aussi dans **Rejoindre**.
 
 - Compiler : `cargo build --release` (le workspace contient le serveur et l'installeur)
 - Tests : `cargo test`
-- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-salon`). Pont vers un salon : `bmulti-server --join CODE --listen 47790`
+- Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-salon`, `--away-grace SECONDES`). Pont vers un salon : `bmulti-server --join CODE --listen 47790`
 - Protocole : TCP, un objet JSON par ligne, avec un champ `type`.
-  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_mode`, `set_lives`, `start`, `boss_result`, `game_over`
-  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `eliminated`, `game_end`, `error`
+  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_deck`, `set_mode`, `set_lives`, `set_difficulty`, `set_sync`, `start`, `live`, `boss_ready`, `boss_result`, `blind_lost`, `game_over`
+  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `live`, `boss_go`, `team_boss`, `eliminated`, `game_end`, `error`
 
 Police de l'installeur : Pixelify Sans, sous licence SIL Open Font License (`installer/assets/OFL.txt`).
 

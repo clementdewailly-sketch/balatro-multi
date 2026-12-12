@@ -80,6 +80,14 @@ B.DIFFICULTIES = {
       mult = function(a) return factorial(a) end },
 }
 
+local MODES = {
+    ffa = { "Chacun pour soi", "Le plus petit score au Boss perd une vie" },
+    teams = { "En équipe", "La moyenne la plus basse au Boss coûte une vie à l'équipe" },
+    coop = { "Coop", "Les scores de l'équipe s'additionnent pour battre le Boss" },
+}
+function B.mode_name(m) return (MODES[m] or MODES.ffa)[1] end
+function B.mode_desc(m) return (MODES[m] or MODES.ffa)[2] end
+
 function B.difficulty(key)
     for _, d in ipairs(B.DIFFICULTIES) do
         if d.key == key then return d end
@@ -137,6 +145,9 @@ end
 -- ---------- connexion ----------
 
 function B.connect(ip, port, retries, label)
+    if not st.target or st.target.kind ~= "salon" or ip ~= "127.0.0.1" then
+        st.target = { kind = "ip", ip = ip, port = port }
+    end
     B.cfg.name = B.player_name()
     B.save_config()
     st.log = {}
@@ -150,6 +161,7 @@ function B.leave()
     net.disconnect()
     st.id, st.host, st.players = nil, nil, {}
     st.in_game = false
+    st.connection_lost, st.resume_pending = false, false
 end
 
 -- Lance l'exécutable rangé dans le dossier bin/ du mod (serveur ou pont vers un salon).
@@ -194,8 +206,22 @@ B.JOIN_PORT = 47790
 function B.join_salon(code)
     local ok, err = launch("--join " .. code .. " --listen " .. B.JOIN_PORT, "Balatro Multi - connexion", true)
     if not ok then return false, err end
+    st.target = { kind = "salon", code = code }
     B.connect("127.0.0.1", B.JOIN_PORT, 15, "salon " .. code:sub(1, 4) .. "-" .. code:sub(5, 8) .. "-" .. code:sub(9, 12) .. "-" .. code:sub(13, 16))
     return true
+end
+
+-- Reconnexion en pleine partie : même cible, même pseudo, le serveur rend la place.
+function B.reconnect()
+    local t = st.target
+    if not t then return end
+    st.reconnecting = true
+    if t.kind == "salon" then
+        local ok, err = B.join_salon(t.code)
+        if not ok then B.notify(err, "life_lost") end
+    else
+        B.connect(t.ip, t.port, 3)
+    end
 end
 
 -- ---------- run multijoueur ----------
@@ -221,6 +247,7 @@ local function start_run(msg)
 end
 
 local function force_game_over()
+    st.coop_wait = nil
     st.eliminated = true
     st.reported_over = true -- le serveur le sait déjà
     G.E_MANAGER:add_event(Event({
@@ -308,10 +335,9 @@ end
 local function refresh_ui()
     st.hud_dirty = true
     if not G.OVERLAY_MENU then ui.current = nil return end
-    if ui.current == "lobby" then ui.open_lobby()
-    elseif ui.current == "scores" then ui.open_scores()
-    elseif ui.current == "waiting" then ui.open_waiting()
-    end
+    local screens = { lobby = ui.open_lobby, scores = ui.open_scores, waiting = ui.open_waiting, team_wait = ui.open_team_wait }
+    local fn = screens[ui.current]
+    if fn then ui.refresh(fn) end
 end
 
 -- Les infos en direct arrivent souvent : on redessine au plus 2 fois par seconde.
@@ -326,43 +352,103 @@ end
 
 -- Le Boss est débloqué : on le lance si le joueur attendait devant.
 local orig_select_blind
+local orig_end_round = end_round
+function B.launch_boss()
+    st.boss_launchable = false
+    st.hud_dirty = true
+    local e = st.boss_e
+    if e and G.STATE == G.STATES.BLIND_SELECT then orig_select_blind(e) end
+end
+
 local function boss_go(ante)
     st.boss_go[ante] = true
     if st.waiting_boss ~= ante then return end
     st.waiting_boss = nil
-    local e = st.pending_select
-    st.pending_select = nil
-    if ui.current == "waiting" and G.OVERLAY_MENU then G.FUNCS.bmulti_close() end
-    B.notify("Tout le monde est là : place au Boss !", "info")
     send_live(0, true)
-    if e then
+    if st.boss_auto and ui.current == "waiting" and G.OVERLAY_MENU then
+        -- Le joueur attendait devant l'écran : on lance le Boss pour lui.
+        G.FUNCS.bmulti_close()
+        B.notify("Tout le monde est là : place au Boss !", "info")
         G.E_MANAGER:add_event(Event({
             trigger = "after", delay = 0.3, blocking = false, blockable = false,
-            func = function()
-                if G.STATE == G.STATES.BLIND_SELECT then orig_select_blind(e) end
-                return true
-            end,
+            func = function() B.launch_boss() return true end,
         }))
+    else
+        st.boss_launchable = true
+        st.hud_dirty = true
+        B.notify("Tout le monde est là : clique sur LANCER LE BOSS", "info")
     end
+end
+
+-- ---------- vies et mode Coop ----------
+
+local function mr_bones_saves(chips, target)
+    for _, j in ipairs(G.jokers and G.jokers.cards or {}) do
+        if j.ability and j.ability.name == "Mr. Bones" and not j.debuff and chips >= target * 0.25 then return true end
+    end
+    return false
+end
+
+local function my_lives()
+    local me = B.me()
+    return me and me.lives or 1
+end
+
+-- Blind raté : on paie une vie au lieu de perdre la partie, sauf s'il ne reste que la dernière.
+local function survive_or_die(ante)
+    if my_lives() <= 1 then return end -- le jeu fait son game over normal
+    net.send({ type = "blind_lost", ante = ante })
+    G.GAME.chips = G.GAME.blind.chips -- passe le test de victoire du jeu
+    if type(G.GAME.blind.dollars) == "number" then G.GAME.blind.dollars = 0 end -- pas de récompense
+    B.notify("Blind raté : tu perds une vie mais tu continues", "life_lost")
+end
+
+-- Coop : le serveur envoie le total de l'équipe pour le Boss.
+function B.team_verdict(ante, total)
+    local w = st.coop_wait
+    if not w or w.ante ~= ante then return end
+    st.coop_wait = nil
+    if ui.current == "team_wait" and G.OVERLAY_MENU then G.FUNCS.bmulti_close() end
+    if (total or 0) >= w.target then
+        G.GAME.chips = G.GAME.blind.chips
+        B.notify("L'équipe a battu le Boss ensemble !", "info")
+    else
+        survive_or_die(ante)
+    end
+    orig_end_round(unpack(w.args))
 end
 
 local function on_message(msg)
     local t = msg.type
     if t == "!connected" then
         net.send({ type = "hello", name = B.player_name(), version = B.VERSION })
+    elseif t == "!error" and st.reconnecting and st.in_game then
+        st.reconnecting = false
+        if G.OVERLAY_MENU then G.FUNCS.bmulti_close() end
+        B.notify("Reconnexion impossible, réessaie dans un instant", "life_lost")
     elseif t == "!error" then
         ui.open_menu("Connexion impossible (" .. tostring(msg.message) .. ") : vérifie l'adresse et que l'hôte est dans son lobby.")
     elseif t == "!closed" then
-        local was_in_game = st.in_game
-        B.leave()
-        if was_in_game and G.STAGE == G.STAGES.RUN then
-            B.notify("Connexion au serveur perdue", "eliminated")
+        if st.in_game and G.STAGE == G.STAGES.RUN then
+            -- On garde la partie : le joueur peut se reconnecter depuis le panneau.
+            st.connection_lost, st.reconnecting = true, false
+            st.hud_dirty = true
+            B.notify("Connexion perdue : clique sur Reconnecter", "life_lost")
         else
+            B.leave()
             ui.open_menu("Connexion au serveur perdue.")
         end
     elseif t == "welcome" then
         st.id = msg.id
-        ui.open_lobby()
+        st.connection_lost, st.reconnecting = false, false
+        if msg.resumed and st.in_game and G.STAGE == G.STAGES.RUN then
+            if G.OVERLAY_MENU then G.FUNCS.bmulti_close() end
+            st.hud_dirty = true
+            B.notify("De retour dans la partie !", "info")
+        else
+            st.resume_pending = msg.resumed and true or false
+            ui.open_lobby()
+        end
     elseif t == "state" then
         st.phase, st.mode, st.lives, st.host = msg.phase, msg.mode, msg.lives, msg.host
         st.difficulty, st.sync_boss = msg.difficulty or "normal", msg.sync_boss ~= false
@@ -379,6 +465,8 @@ local function on_message(msg)
         st.hud_dirty = true
     elseif t == "boss_go" then
         boss_go(msg.ante)
+    elseif t == "team_boss" then
+        B.team_verdict(msg.ante, msg.total)
     elseif t == "error" then
         if msg.fatal then
             B.leave()
@@ -396,7 +484,7 @@ local function on_message(msg)
         if st.in_game then force_game_over() end
     elseif t == "game_end" then
         st.in_game = false
-        st.waiting_boss, st.pending_select = nil, nil
+        st.waiting_boss, st.coop_wait, st.boss_launchable = nil, nil, false
         st.end_text = msg.text
         st.phase = "lobby"
         ui.open_end()
@@ -423,14 +511,24 @@ function Game:update(dt)
     B.tick(dt)
 end
 
--- Fin d'une manche : si c'était un Boss Blind, on envoie le score au serveur.
-local orig_end_round = end_round
+-- Fin d'une manche : score du Boss envoyé au serveur, et blind raté = une vie en moins.
 function end_round(...)
-    if st.in_game and not st.eliminated and G.GAME and G.GAME.blind and G.GAME.blind.boss then
+    if st.in_game and not st.eliminated and G.GAME and G.GAME.blind then
         local ante = G.GAME.round_resets.ante
-        if not st.reported_boss[ante] then
+        local chips, target = to_number(G.GAME.chips), to_number(G.GAME.blind.chips)
+        local boss = G.GAME.blind.boss
+        if boss and not st.reported_boss[ante] then
             st.reported_boss[ante] = true
-            net.send({ type = "boss_result", ante = ante, score = to_number(G.GAME.chips) })
+            net.send({ type = "boss_result", ante = ante, score = chips })
+        end
+        if chips < target and not mr_bones_saves(chips, target) then
+            if st.mode == "coop" and boss and not st.connection_lost then
+                -- On attend le total de l'équipe avant de décider (B.team_verdict).
+                st.coop_wait = { ante = ante, target = target, args = { ... } }
+                ui.open_team_wait()
+                return
+            end
+            survive_or_die(ante)
         end
     end
     return orig_end_round(...)
@@ -456,13 +554,20 @@ G.FUNCS.select_blind = function(e, ...)
         local ante = G.GAME.round_resets.ante
         if not st.boss_go[ante] then
             st.waiting_boss = ante
-            st.pending_select = e
+            st.boss_e, st.boss_auto = e, true
+            -- Le bouton du jeu se désactive après un clic : on le réactive pour pouvoir recliquer.
+            if e and e.config then
+                e.config.button = "select_blind"
+                e.disable_button = nil
+            end
             net.send({ type = "boss_ready", ante = ante })
             send_live(0, true)
             ui.open_waiting()
             return
         end
     end
+    st.boss_launchable = false
+    st.hud_dirty = true
     return orig_select_blind(e, ...)
 end
 
@@ -472,6 +577,7 @@ function Game:main_menu(...)
     if st.in_game then
         -- Le joueur a quitté sa run multijoueur : il abandonne.
         st.in_game = false
+        st.connection_lost = false
         if not st.reported_over then net.send({ type = "game_over" }) end
     end
     ui.add_menu_button()
@@ -486,9 +592,15 @@ function Game:main_menu(...)
 end
 
 local orig_start_run = Game.start_run
-function Game:start_run(...)
+function Game:start_run(args, ...)
     ui.remove_menu_button()
-    return orig_start_run(self, ...)
+    -- Joueur revenu dans une partie en cours : "Continuer" reprend sa run multijoueur.
+    if st.resume_pending and args and args.savetext then
+        st.resume_pending = false
+        st.in_game, st.eliminated, st.reported_over = true, false, false
+        st.boss_go, st.reported_boss = st.boss_go or {}, st.reported_boss or {}
+    end
+    return orig_start_run(self, args, ...)
 end
 
 -- TAB pendant une run multijoueur : tableau des scores.

@@ -8,7 +8,7 @@ mod p2p;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -21,7 +21,7 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 16 * 1024;
@@ -31,6 +31,13 @@ const DECKS: &[&str] = &[
     "b_red", "b_blue", "b_yellow", "b_green", "b_black", "b_magic", "b_nebula", "b_ghost",
     "b_abandoned", "b_checkered", "b_zodiac", "b_painted", "b_anaglyph", "b_plasma", "b_erratic",
 ];
+/// Temps laissé à un joueur déconnecté pour revenir dans la partie (--away-grace pour changer).
+static AWAY_GRACE_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(180);
+
+fn away_grace() -> u64 {
+    AWAY_GRACE_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Difficultés : multiplicateur des blinds appliqué par le mod.
 const DIFFICULTIES: &[&str] = &["facile", "normal", "exponentiel", "factoriel", "cauchemar"];
 
@@ -72,6 +79,8 @@ impl Live {
 enum Mode {
     Ffa,
     Teams,
+    /// Équipes : la somme des scores de l'équipe doit battre le Boss.
+    Coop,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Debug)]
@@ -96,6 +105,8 @@ enum ClientMsg {
     Start,
     BossResult { ante: u32, score: f64 },
     BossReady { ante: u32 },
+    /// Le joueur a raté un blind : il perd une vie au lieu de perdre sa partie.
+    BlindLost { ante: u32 },
     Live { live: Live },
     GameOver,
     Ping,
@@ -112,6 +123,8 @@ struct Player {
     ante: u32,
     last_score: f64,
     live: Live,
+    /// Déconnecté pendant la partie : il peut revenir avec le même pseudo.
+    away: Option<Instant>,
     tx: UnboundedSender<String>,
 }
 
@@ -128,6 +141,8 @@ struct Server {
     /// ante -> joueurs arrivés devant le Boss
     boss_ready: BTreeMap<u32, HashSet<u32>>,
     boss_released: HashSet<u32>,
+    /// Coop : (ante, équipe) dont le total a déjà été envoyé
+    coop_sent: HashSet<(u32, u8)>,
     /// ante -> (joueur -> score du boss)
     results: BTreeMap<u32, HashMap<u32, f64>>,
     team_lives: BTreeMap<u8, i32>,
@@ -158,6 +173,7 @@ impl Server {
             phase: Phase::Lobby,
             boss_ready: BTreeMap::new(),
             boss_released: HashSet::new(),
+            coop_sent: HashSet::new(),
             results: BTreeMap::new(),
             team_lives: BTreeMap::new(),
             started_units: 0,
@@ -195,7 +211,7 @@ impl Server {
             .map(|p| {
                 let lives = match self.mode {
                     Mode::Ffa => p.lives,
-                    Mode::Teams => *self.team_lives.get(&p.team).unwrap_or(&p.lives),
+                    Mode::Teams | Mode::Coop => *self.team_lives.get(&p.team).unwrap_or(&p.lives),
                 };
                 json!({
                     "id": p.id, "name": p.name, "team": p.team, "deck": p.deck, "ready": p.ready,
@@ -243,7 +259,7 @@ impl Server {
     fn unit_of(&self, p: &Player) -> Unit {
         match self.mode {
             Mode::Ffa => p.id,
-            Mode::Teams => p.team as u32,
+            Mode::Teams | Mode::Coop => p.team as u32,
         }
     }
 
@@ -262,7 +278,7 @@ impl Server {
     fn unit_label(&self, unit: Unit) -> String {
         match self.mode {
             Mode::Ffa => self.name_of(unit),
-            Mode::Teams => format!("L'équipe {}", team_name(unit as u8)),
+            Mode::Teams | Mode::Coop => format!("L'équipe {}", team_name(unit as u8)),
         }
     }
 
@@ -279,7 +295,24 @@ impl Server {
 
     fn join(&mut self, name: &str, tx: UnboundedSender<String>) -> Result<u32, String> {
         if self.phase == Phase::InGame {
-            return Err("Une partie est déjà en cours.".into());
+            // Un joueur déconnecté reprend sa place avec le même pseudo.
+            let wanted = name.trim().to_lowercase();
+            let back = self.players.values().find(|p| p.away.is_some() && p.name.to_lowercase() == wanted).map(|p| p.id);
+            let Some(id) = back else {
+                return Err("Une partie est déjà en cours. Pour revenir, reconnecte-toi avec le même pseudo.".into());
+            };
+            let p = self.players.get_mut(&id).unwrap();
+            p.tx = tx;
+            p.away = None;
+            let name = p.name.clone();
+            if self.host.is_none() {
+                self.host = Some(id);
+            }
+            self.send_to(id, &json!({"type": "welcome", "id": id, "version": VERSION, "resumed": true}));
+            self.event("info", format!("{name} est revenu dans la partie"));
+            self.after_change();
+            self.sync();
+            return Ok(id);
         }
         if self.players.len() >= MAX_PLAYERS {
             return Err("Le lobby est plein (8 joueurs max).".into());
@@ -295,7 +328,7 @@ impl Server {
             id,
             Player {
                 id, name: clean.clone(), team, deck: "b_red".into(), ready: false,
-                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), tx,
+                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), away: None, tx,
             },
         );
         if self.host.is_none() {
@@ -308,21 +341,60 @@ impl Server {
         Ok(id)
     }
 
-    fn leave(&mut self, id: u32) {
-        let Some(p) = self.players.remove(&id) else { return };
-        log!("[lobby] {} est parti", p.name);
+    fn leave(&mut self, id: u32, tx: &UnboundedSender<String>) {
+        // Une vieille connexion qui se ferme après une reconnexion ne doit rien changer.
+        let Some(p) = self.players.get(&id) else { return };
+        if !p.tx.same_channel(tx) {
+            return;
+        }
+        let name = p.name.clone();
+        log!("[lobby] {name} est parti");
+        if self.phase == Phase::InGame {
+            // On garde sa place un moment : il ne bloque personne en attendant.
+            self.players.get_mut(&id).unwrap().away = Some(Instant::now());
+            let secs = away_grace();
+            let delay = if secs >= 120 { format!("{} minutes", secs / 60) } else { format!("{secs} secondes") };
+            self.event("eliminated", format!("{name} s'est déconnecté : il a {delay} pour revenir"));
+        } else {
+            self.players.remove(&id);
+            self.event("info", format!("{name} a quitté le lobby"));
+        }
         if self.host == Some(id) {
-            self.host = self.players.keys().next().copied();
+            self.host = self.players.values().find(|p| p.away.is_none()).map(|p| p.id);
             if let Some(h) = self.host {
                 self.event("info", format!("{} est maintenant l'hôte", self.name_of(h)));
             }
         }
         if self.phase == Phase::InGame {
-            self.event("eliminated", format!("{} s'est déconnecté", p.name));
             self.after_change();
-        } else {
-            self.event("info", format!("{} a quitté le lobby", p.name));
         }
+        self.sync();
+    }
+
+    /// Joueurs en jeu et connectés : ce sont eux qu'on attend (Boss, résultats).
+    fn present_alive(&self) -> Vec<u32> {
+        self.players.values().filter(|p| p.alive && p.away.is_none()).map(|p| p.id).collect()
+    }
+
+    /// Élimine les joueurs partis depuis trop longtemps. Appelé régulièrement.
+    fn expire_away(&mut self) {
+        if self.phase != Phase::InGame {
+            return;
+        }
+        let late: Vec<u32> = self
+            .players
+            .values()
+            .filter(|p| p.alive && p.away.map(|t| t.elapsed().as_secs() >= away_grace()).unwrap_or(false))
+            .map(|p| p.id)
+            .collect();
+        if late.is_empty() {
+            return;
+        }
+        for id in late {
+            self.players.get_mut(&id).unwrap().alive = false;
+            self.event("eliminated", format!("{} n'est pas revenu à temps : éliminé", self.name_of(id)));
+        }
+        self.after_change();
         self.sync();
     }
 
@@ -368,6 +440,11 @@ impl Server {
                     // Répartition automatique en deux équipes équilibrées.
                     for (i, p) in self.players.values_mut().enumerate() {
                         p.team = if i % 2 == 0 { 1 } else { 2 };
+                    }
+                } else if mode == Mode::Coop {
+                    // Par défaut, tout le monde ensemble contre le jeu.
+                    for p in self.players.values_mut() {
+                        p.team = 1;
                     }
                 }
                 self.settings_changed();
@@ -419,6 +496,16 @@ impl Server {
                 self.after_change();
                 self.sync();
             }
+            ClientMsg::BlindLost { ante } => {
+                if self.phase != Phase::InGame || !self.players.get(&id).map(|p| p.alive).unwrap_or(false) {
+                    return;
+                }
+                let unit = self.unit_of(&self.players[&id]);
+                let name = self.name_of(id);
+                self.lose_life(unit, format!("{name} a raté un blind (ante {ante})"));
+                self.after_change();
+                self.sync();
+            }
             ClientMsg::BossReady { ante } => {
                 if self.phase != Phase::InGame || !self.players.get(&id).map(|p| p.alive).unwrap_or(false) {
                     return;
@@ -453,7 +540,7 @@ impl Server {
                 let name = self.name_of(id);
                 match self.mode {
                     Mode::Ffa => self.event("eliminated", format!("{name} a perdu sa partie et est éliminé")),
-                    Mode::Teams => {
+                    Mode::Teams | Mode::Coop => {
                         self.event("eliminated", format!("{name} a perdu sa partie"));
                         let team = self.players[&id].team;
                         if !self.team_alive(team) {
@@ -487,6 +574,7 @@ impl Server {
         }
         self.team_lives.clear();
         self.results.clear();
+        self.coop_sent.clear();
         self.boss_ready.clear();
         self.boss_released.clear();
         let lives = self.lives;
@@ -497,7 +585,7 @@ impl Server {
             p.last_score = 0.0;
             p.live = Live::default();
         }
-        if self.mode == Mode::Teams {
+        if self.mode != Mode::Ffa {
             let teams: Vec<u8> = self.players.values().map(|p| p.team).collect();
             for t in teams {
                 self.team_lives.insert(t, lives);
@@ -525,9 +613,41 @@ impl Server {
 
     /// Appelé après chaque résultat, défaite ou déconnexion.
     fn after_change(&mut self) {
+        self.check_coop();
         self.resolve_antes();
         self.check_boss_barriers();
         self.check_winner();
+    }
+
+    /// Coop : dès que toute l'équipe a fini le Boss d'une ante, on envoie le total de l'équipe.
+    /// Chaque joueur compare ce total à la mise du Boss chez lui.
+    fn check_coop(&mut self) {
+        if self.mode != Mode::Coop || self.phase != Phase::InGame {
+            return;
+        }
+        let present = self.present_alive();
+        let mut to_send = Vec::new();
+        for (ante, scores) in &self.results {
+            let teams: HashSet<u8> = present.iter().map(|id| self.players[id].team).collect();
+            for team in teams {
+                if self.coop_sent.contains(&(*ante, team)) {
+                    continue;
+                }
+                let members: Vec<u32> = present.iter().copied().filter(|id| self.players[id].team == team).collect();
+                if members.iter().any(|id| !scores.contains_key(id)) {
+                    continue; // on attend le reste de l'équipe
+                }
+                let total: f64 = scores.iter().filter(|(id, _)| self.players.get(id).map(|p| p.team) == Some(team)).map(|(_, s)| s).sum();
+                to_send.push((*ante, team, total, members));
+            }
+        }
+        for (ante, team, total, members) in to_send {
+            self.coop_sent.insert((ante, team));
+            log!("[partie] coop : équipe {} totalise {total} à l'ante {ante}", team_name(team));
+            for id in members {
+                self.send_to(id, &json!({"type": "team_boss", "ante": ante, "total": total}));
+            }
+        }
     }
 
     /// Le Boss d'une ante démarre quand tous les joueurs encore en vie sont arrivés devant.
@@ -535,7 +655,7 @@ impl Server {
         if self.phase != Phase::InGame {
             return;
         }
-        let alive: Vec<u32> = self.players.values().filter(|p| p.alive).map(|p| p.id).collect();
+        let alive = self.present_alive();
         let ready: Vec<u32> = self
             .boss_ready
             .iter()
@@ -553,12 +673,15 @@ impl Server {
     /// Compare les scores des boss, ante par ante, dès que tous les joueurs encore en vie ont joué.
     fn resolve_antes(&mut self) {
         while let Some((&ante, _)) = self.results.iter().next() {
-            let required: Vec<u32> = self.players.values().filter(|p| p.alive).map(|p| p.id).collect();
+            let required = self.present_alive();
             let scores = &self.results[&ante];
             if required.iter().any(|id| !scores.contains_key(id)) {
                 return; // on attend les retardataires
             }
             let scores = self.results.remove(&ante).unwrap();
+            if self.mode == Mode::Coop {
+                continue;
+            }
 
             // Score de chaque unité (joueur, ou moyenne de l'équipe).
             let mut unit_scores: BTreeMap<Unit, (f64, u32)> = BTreeMap::new();
@@ -579,12 +702,13 @@ impl Server {
                 continue;
             }
             for unit in losers {
-                self.lose_life(unit, ante);
+                let label = self.unit_label(unit);
+                self.lose_life(unit, format!("{label} a le plus petit score de l'ante {ante}"));
             }
         }
     }
 
-    fn lose_life(&mut self, unit: Unit, ante: u32) {
+    fn lose_life(&mut self, unit: Unit, reason: String) {
         let label = self.unit_label(unit);
         let left = match self.mode {
             Mode::Ffa => {
@@ -592,19 +716,20 @@ impl Server {
                 p.lives -= 1;
                 p.lives
             }
-            Mode::Teams => {
+            Mode::Teams | Mode::Coop => {
                 let l = self.team_lives.entry(unit as u8).or_insert(1);
                 *l -= 1;
                 *l
             }
         };
-        self.event("life_lost", format!("{label} a le plus petit score de l'ante {ante} et perd une vie ({left} restante(s))"));
+        let who = if self.mode == Mode::Ffa { String::new() } else { format!(" : {label}") };
+        self.event("life_lost", format!("{reason}{who} perd une vie ({left} restante(s))"));
         if left <= 0 {
             let mut out = Vec::new();
             for p in self.players.values_mut() {
                 let hit = match self.mode {
                     Mode::Ffa => p.id == unit,
-                    Mode::Teams => p.team as u32 == unit,
+                    Mode::Teams | Mode::Coop => p.team as u32 == unit,
                 };
                 if hit && p.alive {
                     p.alive = false;
@@ -630,19 +755,25 @@ impl Server {
         let text = match alive.first() {
             Some(&u) => match self.mode {
                 Mode::Ffa => format!("{} remporte la partie !", self.name_of(u)),
-                Mode::Teams => format!("L'équipe {} remporte la partie !", team_name(u as u8)),
+                Mode::Teams | Mode::Coop => format!("L'équipe {} remporte la partie !", team_name(u as u8)),
             },
+            None if self.started_units < 2 && self.mode == Mode::Coop => {
+                let ante = self.players.values().map(|p| p.ante).max().unwrap_or(1);
+                format!("L'équipe est tombée à l'ante {ante}. Bien joué !")
+            }
             None if self.started_units < 2 => "Partie de test terminée.".to_string(),
             None => "Personne ne survit... égalité !".to_string(),
         };
         log!("[partie] fin : {text}");
         let winner_id = if self.mode == Mode::Ffa { alive.first().copied() } else { None };
-        let winner_team = if self.mode == Mode::Teams { alive.first().copied() } else { None };
+        let winner_team = if self.mode != Mode::Ffa { alive.first().copied() } else { None };
         self.broadcast(&json!({"type": "game_end", "text": text, "winner_id": winner_id, "winner_team": winner_team}));
         self.phase = Phase::Lobby;
         self.results.clear();
         self.boss_ready.clear();
         self.boss_released.clear();
+        self.coop_sent.clear();
+        self.players.retain(|_, p| p.away.is_none());
         for p in self.players.values_mut() {
             p.ready = false;
         }
@@ -722,7 +853,7 @@ async fn handle_conn(stream: TcpStream, server: Arc<Mutex<Server>>, exit_when_em
     let empty = {
         let mut s = server.lock().unwrap();
         if let Some(id) = my_id {
-            s.leave(id);
+            s.leave(id, &tx);
         }
         my_id.is_some() && s.players.is_empty()
     };
@@ -764,6 +895,12 @@ async fn main() {
             "--allow-solo" => allow_solo = true,
             "--exit-when-empty" => exit_when_empty = true,
             "--no-salon" => salon = false,
+            "--away-grace" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    AWAY_GRACE_SECS.store(v, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             "--p2p-test" => p2p_test = true,
             "--join" => {
                 i += 1;
@@ -804,6 +941,15 @@ async fn main() {
     }
 
     let server = Arc::new(Mutex::new(Server::new(allow_solo)));
+    {
+        let server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                server.lock().unwrap().expire_away();
+            }
+        });
+    }
     if salon {
         let code = p2p::new_code();
         let srv = server.clone();
