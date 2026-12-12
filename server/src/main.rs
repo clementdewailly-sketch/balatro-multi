@@ -1,0 +1,616 @@
+//! Serveur du mod multijoueur Balatro Multi.
+//! Protocole : un objet JSON par ligne, dans les deux sens, sur TCP.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+/// Affiche une ligne de log sans jamais planter (console fermée, etc.).
+macro_rules! log {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+const VERSION: &str = "0.1.0";
+const MAX_PLAYERS: usize = 8;
+const MAX_TEAMS: u8 = 4;
+const MAX_LINE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Ffa,
+    Teams,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Debug)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Lobby,
+    InGame,
+}
+
+/// Messages envoyés par le jeu au serveur.
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMsg {
+    Hello { name: String, version: String },
+    SetReady { ready: bool },
+    SetTeam { team: u8 },
+    SetMode { mode: Mode },
+    SetLives { lives: i32 },
+    Start,
+    BossResult { ante: u32, score: f64 },
+    GameOver,
+    Ping,
+}
+
+struct Player {
+    id: u32,
+    name: String,
+    team: u8,
+    ready: bool,
+    lives: i32,
+    alive: bool,
+    ante: u32,
+    last_score: f64,
+    tx: UnboundedSender<String>,
+}
+
+struct Server {
+    players: BTreeMap<u32, Player>,
+    host: Option<u32>,
+    next_id: u32,
+    mode: Mode,
+    lives: i32,
+    phase: Phase,
+    /// ante -> (joueur -> score du boss)
+    results: BTreeMap<u32, HashMap<u32, f64>>,
+    team_lives: BTreeMap<u8, i32>,
+    started_units: usize,
+    allow_solo: bool,
+}
+
+/// Identifiant d'une "unité" qui gagne ou perd des vies :
+/// un joueur en chacun pour soi, une équipe en mode équipe.
+type Unit = u32;
+
+impl Server {
+    fn new(allow_solo: bool) -> Self {
+        Server {
+            players: BTreeMap::new(),
+            host: None,
+            next_id: 1,
+            mode: Mode::Ffa,
+            lives: 4,
+            phase: Phase::Lobby,
+            results: BTreeMap::new(),
+            team_lives: BTreeMap::new(),
+            started_units: 0,
+            allow_solo,
+        }
+    }
+
+    // ---------- envoi ----------
+
+    fn send_to(&self, id: u32, msg: &Value) {
+        if let Some(p) = self.players.get(&id) {
+            let _ = p.tx.send(msg.to_string());
+        }
+    }
+
+    fn broadcast(&self, msg: &Value) {
+        let line = msg.to_string();
+        for p in self.players.values() {
+            let _ = p.tx.send(line.clone());
+        }
+    }
+
+    fn event(&self, kind: &str, text: String) {
+        log!("[partie] {text}");
+        self.broadcast(&json!({"type": "event", "kind": kind, "text": text}));
+    }
+
+    fn state(&self) -> Value {
+        let players: Vec<Value> = self
+            .players
+            .values()
+            .map(|p| {
+                let lives = match self.mode {
+                    Mode::Ffa => p.lives,
+                    Mode::Teams => *self.team_lives.get(&p.team).unwrap_or(&p.lives),
+                };
+                json!({
+                    "id": p.id, "name": p.name, "team": p.team, "ready": p.ready,
+                    "lives": lives, "alive": p.alive, "ante": p.ante, "last_score": p.last_score,
+                })
+            })
+            .collect();
+        let teams: Vec<Value> = self
+            .team_lives
+            .iter()
+            .map(|(t, l)| json!({"team": t, "lives": l, "alive": self.team_alive(*t)}))
+            .collect();
+        json!({
+            "type": "state",
+            "phase": self.phase,
+            "mode": self.mode,
+            "lives": self.lives,
+            "host": self.host,
+            "players": players,
+            "teams": teams,
+        })
+    }
+
+    fn sync(&self) {
+        self.broadcast(&self.state());
+    }
+
+    // ---------- outils ----------
+
+    fn name_of(&self, id: u32) -> String {
+        self.players.get(&id).map(|p| p.name.clone()).unwrap_or_else(|| "?".into())
+    }
+
+    fn team_alive(&self, team: u8) -> bool {
+        *self.team_lives.get(&team).unwrap_or(&0) > 0
+            && self.players.values().any(|p| p.team == team && p.alive)
+    }
+
+    fn unit_of(&self, p: &Player) -> Unit {
+        match self.mode {
+            Mode::Ffa => p.id,
+            Mode::Teams => p.team as u32,
+        }
+    }
+
+    fn alive_units(&self) -> Vec<Unit> {
+        let mut units: Vec<Unit> = self
+            .players
+            .values()
+            .filter(|p| p.alive)
+            .map(|p| self.unit_of(p))
+            .collect();
+        units.sort();
+        units.dedup();
+        units
+    }
+
+    fn unit_label(&self, unit: Unit) -> String {
+        match self.mode {
+            Mode::Ffa => self.name_of(unit),
+            Mode::Teams => format!("L'équipe {}", team_name(unit as u8)),
+        }
+    }
+
+    fn smallest_team(&self) -> u8 {
+        let mut counts = [0usize; MAX_TEAMS as usize];
+        for p in self.players.values() {
+            counts[(p.team - 1) as usize] += 1;
+        }
+        // On remplit d'abord les équipes 1 et 2.
+        if counts[0] <= counts[1] { 1 } else { 2 }
+    }
+
+    // ---------- connexions ----------
+
+    fn join(&mut self, name: &str, tx: UnboundedSender<String>) -> Result<u32, String> {
+        if self.phase == Phase::InGame {
+            return Err("Une partie est déjà en cours.".into());
+        }
+        if self.players.len() >= MAX_PLAYERS {
+            return Err("Le lobby est plein (8 joueurs max).".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut clean: String = name.trim().chars().filter(|c| !c.is_control()).take(16).collect();
+        if clean.is_empty() {
+            clean = format!("Joueur {id}");
+        }
+        let team = self.smallest_team();
+        self.players.insert(
+            id,
+            Player { id, name: clean.clone(), team, ready: false, lives: 0, alive: false, ante: 0, last_score: 0.0, tx },
+        );
+        if self.host.is_none() {
+            self.host = Some(id);
+        }
+        log!("[lobby] {clean} a rejoint (id {id})");
+        self.send_to(id, &json!({"type": "welcome", "id": id, "version": VERSION}));
+        self.event("info", format!("{clean} a rejoint le lobby"));
+        self.sync();
+        Ok(id)
+    }
+
+    fn leave(&mut self, id: u32) {
+        let Some(p) = self.players.remove(&id) else { return };
+        log!("[lobby] {} est parti", p.name);
+        if self.host == Some(id) {
+            self.host = self.players.keys().next().copied();
+            if let Some(h) = self.host {
+                self.event("info", format!("{} est maintenant l'hôte", self.name_of(h)));
+            }
+        }
+        if self.phase == Phase::InGame {
+            self.event("eliminated", format!("{} s'est déconnecté", p.name));
+            self.after_change();
+        } else {
+            self.event("info", format!("{} a quitté le lobby", p.name));
+        }
+        self.sync();
+    }
+
+    // ---------- messages ----------
+
+    fn handle(&mut self, id: u32, msg: ClientMsg) {
+        let is_host = self.host == Some(id);
+        let err = |s: &Server, m: &str| s.send_to(id, &json!({"type": "error", "message": m}));
+        match msg {
+            ClientMsg::Hello { .. } | ClientMsg::Ping => {}
+            ClientMsg::SetReady { ready } => {
+                if self.phase == Phase::Lobby {
+                    if let Some(p) = self.players.get_mut(&id) {
+                        p.ready = ready;
+                    }
+                    self.sync();
+                }
+            }
+            ClientMsg::SetTeam { team } => {
+                if self.phase == Phase::Lobby && (1..=MAX_TEAMS).contains(&team) {
+                    if let Some(p) = self.players.get_mut(&id) {
+                        p.team = team;
+                    }
+                    self.sync();
+                }
+            }
+            ClientMsg::SetMode { mode } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer le mode.");
+                }
+                self.mode = mode;
+                if mode == Mode::Teams {
+                    // Répartition automatique en deux équipes équilibrées.
+                    for (i, p) in self.players.values_mut().enumerate() {
+                        p.team = if i % 2 == 0 { 1 } else { 2 };
+                    }
+                }
+                self.sync();
+            }
+            ClientMsg::SetLives { lives } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer les vies.");
+                }
+                self.lives = lives.clamp(1, 9);
+                self.sync();
+            }
+            ClientMsg::Start => {
+                if !is_host {
+                    return err(self, "Seul l'hôte peut lancer la partie.");
+                }
+                if let Err(m) = self.start() {
+                    err(self, &m);
+                }
+            }
+            ClientMsg::BossResult { ante, score } => {
+                if self.phase != Phase::InGame {
+                    return;
+                }
+                let score = if score.is_finite() { score.max(0.0) } else { f64::MAX };
+                if let Some(p) = self.players.get_mut(&id) {
+                    if !p.alive {
+                        return;
+                    }
+                    p.ante = p.ante.max(ante + 1);
+                    p.last_score = score;
+                }
+                self.results.entry(ante).or_default().insert(id, score);
+                self.after_change();
+                self.sync();
+            }
+            ClientMsg::GameOver => {
+                if self.phase != Phase::InGame {
+                    return;
+                }
+                let was_alive = self.players.get(&id).map(|p| p.alive).unwrap_or(false);
+                if !was_alive {
+                    return;
+                }
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.alive = false;
+                }
+                let name = self.name_of(id);
+                match self.mode {
+                    Mode::Ffa => self.event("eliminated", format!("{name} a perdu sa partie et est éliminé")),
+                    Mode::Teams => {
+                        self.event("eliminated", format!("{name} a perdu sa partie"));
+                        let team = self.players[&id].team;
+                        if !self.team_alive(team) {
+                            self.team_lives.insert(team, 0);
+                            self.event("eliminated", format!("L'équipe {} est éliminée", team_name(team)));
+                        }
+                    }
+                }
+                self.after_change();
+                self.sync();
+            }
+        }
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        if self.phase != Phase::Lobby {
+            return Err("La partie est déjà lancée.".into());
+        }
+        let min = if self.allow_solo { 1 } else { 2 };
+        if self.players.len() < min {
+            return Err("Il faut au moins 2 joueurs.".into());
+        }
+        if self.players.values().any(|p| Some(p.id) != self.host && !p.ready) {
+            return Err("Tout le monde n'est pas prêt.".into());
+        }
+        if self.mode == Mode::Teams && !self.allow_solo {
+            let first = self.players.values().next().unwrap().team;
+            if self.players.values().all(|p| p.team == first) {
+                return Err("Il faut au moins 2 équipes différentes.".into());
+            }
+        }
+        self.team_lives.clear();
+        self.results.clear();
+        let lives = self.lives;
+        for p in self.players.values_mut() {
+            p.lives = lives;
+            p.alive = true;
+            p.ante = 1;
+            p.last_score = 0.0;
+        }
+        if self.mode == Mode::Teams {
+            let teams: Vec<u8> = self.players.values().map(|p| p.team).collect();
+            for t in teams {
+                self.team_lives.insert(t, lives);
+            }
+        }
+        self.started_units = self.alive_units().len();
+        self.phase = Phase::InGame;
+        let seed = make_seed();
+        log!("[partie] lancement, seed {seed}, mode {:?}", self.mode);
+        self.broadcast(&json!({"type": "start", "seed": seed, "mode": self.mode, "lives": lives}));
+        self.sync();
+        Ok(())
+    }
+
+    /// Appelé après chaque résultat, défaite ou déconnexion.
+    fn after_change(&mut self) {
+        self.resolve_antes();
+        self.check_winner();
+    }
+
+    /// Compare les scores des boss, ante par ante, dès que tous les joueurs encore en vie ont joué.
+    fn resolve_antes(&mut self) {
+        while let Some((&ante, _)) = self.results.iter().next() {
+            let required: Vec<u32> = self.players.values().filter(|p| p.alive).map(|p| p.id).collect();
+            let scores = &self.results[&ante];
+            if required.iter().any(|id| !scores.contains_key(id)) {
+                return; // on attend les retardataires
+            }
+            let scores = self.results.remove(&ante).unwrap();
+
+            // Score de chaque unité (joueur, ou moyenne de l'équipe).
+            let mut unit_scores: BTreeMap<Unit, (f64, u32)> = BTreeMap::new();
+            for id in &required {
+                let unit = self.unit_of(&self.players[id]);
+                let e = unit_scores.entry(unit).or_insert((0.0, 0));
+                e.0 += scores[id];
+                e.1 += 1;
+            }
+            if unit_scores.len() < 2 {
+                continue;
+            }
+            let avg: Vec<(Unit, f64)> = unit_scores.iter().map(|(u, (s, n))| (*u, s / *n as f64)).collect();
+            let min = avg.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+            let losers: Vec<Unit> = avg.iter().filter(|(_, s)| *s == min).map(|(u, _)| *u).collect();
+            if losers.len() == avg.len() {
+                self.event("info", format!("Ante {ante} : égalité parfaite, personne ne perd de vie"));
+                continue;
+            }
+            for unit in losers {
+                self.lose_life(unit, ante);
+            }
+        }
+    }
+
+    fn lose_life(&mut self, unit: Unit, ante: u32) {
+        let label = self.unit_label(unit);
+        let left = match self.mode {
+            Mode::Ffa => {
+                let p = self.players.get_mut(&unit).unwrap();
+                p.lives -= 1;
+                p.lives
+            }
+            Mode::Teams => {
+                let l = self.team_lives.entry(unit as u8).or_insert(1);
+                *l -= 1;
+                *l
+            }
+        };
+        self.event("life_lost", format!("{label} a le plus petit score de l'ante {ante} et perd une vie ({left} restante(s))"));
+        if left <= 0 {
+            let mut out = Vec::new();
+            for p in self.players.values_mut() {
+                let hit = match self.mode {
+                    Mode::Ffa => p.id == unit,
+                    Mode::Teams => p.team as u32 == unit,
+                };
+                if hit && p.alive {
+                    p.alive = false;
+                    out.push(p.id);
+                }
+            }
+            for id in out {
+                self.send_to(id, &json!({"type": "eliminated"}));
+            }
+            self.event("eliminated", format!("{label} n'a plus de vies : éliminé !"));
+        }
+    }
+
+    fn check_winner(&mut self) {
+        if self.phase != Phase::InGame {
+            return;
+        }
+        let alive = self.alive_units();
+        let over = if self.started_units >= 2 { alive.len() <= 1 } else { alive.is_empty() };
+        if !over {
+            return;
+        }
+        let text = match alive.first() {
+            Some(&u) => match self.mode {
+                Mode::Ffa => format!("{} remporte la partie !", self.name_of(u)),
+                Mode::Teams => format!("L'équipe {} remporte la partie !", team_name(u as u8)),
+            },
+            None if self.started_units < 2 => "Partie de test terminée.".to_string(),
+            None => "Personne ne survit... égalité !".to_string(),
+        };
+        log!("[partie] fin : {text}");
+        let winner_id = if self.mode == Mode::Ffa { alive.first().copied() } else { None };
+        let winner_team = if self.mode == Mode::Teams { alive.first().copied() } else { None };
+        self.broadcast(&json!({"type": "game_end", "text": text, "winner_id": winner_id, "winner_team": winner_team}));
+        self.phase = Phase::Lobby;
+        self.results.clear();
+        for p in self.players.values_mut() {
+            p.ready = false;
+        }
+    }
+}
+
+fn team_name(team: u8) -> &'static str {
+    match team {
+        1 => "Rouge",
+        2 => "Bleue",
+        3 => "Verte",
+        _ => "Dorée",
+    }
+}
+
+/// Seed au format Balatro : 8 caractères, sans 0 ni O.
+fn make_seed() -> String {
+    const CHARS: &[u8] = b"123456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
+    let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15;
+    (0..8)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            CHARS[(x % CHARS.len() as u64) as usize] as char
+        })
+        .collect()
+}
+
+async fn handle_conn(stream: TcpStream, server: Arc<Mutex<Server>>, exit_when_empty: bool) {
+    let _ = stream.set_nodelay(true);
+    let (read, mut write) = stream.into_split();
+    let (tx, mut rx) = unbounded_channel::<String>();
+
+    // Tâche d'écriture : vide la file de messages vers le socket.
+    let writer = tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            if write.write_all(line.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
+                break;
+            }
+        }
+        let _ = write.shutdown().await;
+    });
+
+    let mut lines = BufReader::new(read).lines();
+    let mut my_id: Option<u32> = None;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.len() > MAX_LINE {
+            break;
+        }
+        let msg: ClientMsg = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(_) => continue, // message inconnu : on l'ignore
+        };
+        let mut s = server.lock().unwrap();
+        match (my_id, msg) {
+            (None, ClientMsg::Hello { name, version }) => {
+                if version != VERSION {
+                    let m = format!("Versions différentes : serveur {VERSION}, mod {version}.");
+                    let _ = tx.send(json!({"type": "error", "message": m, "fatal": true}).to_string());
+                    break;
+                }
+                match s.join(&name, tx.clone()) {
+                    Ok(id) => my_id = Some(id),
+                    Err(m) => {
+                        let _ = tx.send(json!({"type": "error", "message": m, "fatal": true}).to_string());
+                        break;
+                    }
+                }
+            }
+            (None, _) => {}
+            (Some(id), msg) => s.handle(id, msg),
+        }
+    }
+
+    {
+        let mut s = server.lock().unwrap();
+        if let Some(id) = my_id {
+            s.leave(id);
+        }
+        if exit_when_empty && my_id.is_some() && s.players.is_empty() {
+            log!("Plus personne dans le lobby, arrêt du serveur.");
+            std::process::exit(0);
+        }
+    }
+    drop(tx);
+    let _ = writer.await;
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut port: u16 = 7777;
+    let mut allow_solo = false;
+    let mut exit_when_empty = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                i += 1;
+                port = args.get(i).and_then(|p| p.parse().ok()).unwrap_or(port);
+            }
+            "--allow-solo" => allow_solo = true,
+            "--exit-when-empty" => exit_when_empty = true,
+            other => log!("Option inconnue : {other}"),
+        }
+        i += 1;
+    }
+
+    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            log!("Impossible d'ouvrir le port {port} : {e}");
+            std::process::exit(1);
+        }
+    };
+    log!("Balatro Multi - serveur {VERSION} en écoute sur le port {port}");
+    if allow_solo {
+        log!("(mode test : partie possible à 1 joueur)");
+    }
+
+    let server = Arc::new(Mutex::new(Server::new(allow_solo)));
+    loop {
+        match listener.accept().await {
+            Ok((stream, addr)) => {
+                log!("[réseau] connexion de {addr}");
+                tokio::spawn(handle_conn(stream, server.clone(), exit_when_empty));
+            }
+            Err(e) => log!("[réseau] erreur : {e}"),
+        }
+    }
+}
