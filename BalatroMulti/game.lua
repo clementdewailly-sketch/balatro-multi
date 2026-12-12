@@ -29,15 +29,29 @@ local st = B.state
 
 -- Decks de base, dans l'ordre du jeu.
 B.DECKS = {
-    { key = "b_red", name = "Deck rouge" }, { key = "b_blue", name = "Deck bleu" },
-    { key = "b_yellow", name = "Deck jaune" }, { key = "b_green", name = "Deck vert" },
-    { key = "b_black", name = "Deck noir" }, { key = "b_magic", name = "Deck magique" },
-    { key = "b_nebula", name = "Deck nébuleuse" }, { key = "b_ghost", name = "Deck fantôme" },
-    { key = "b_abandoned", name = "Deck abandonné" }, { key = "b_checkered", name = "Deck à damier" },
-    { key = "b_zodiac", name = "Deck zodiaque" }, { key = "b_painted", name = "Deck peint" },
-    { key = "b_anaglyph", name = "Deck anaglyphe" }, { key = "b_plasma", name = "Deck plasma" },
-    { key = "b_erratic", name = "Deck erratique" },
+    { key = "b_red", name = "Deck rouge", desc = "+1 défausse à chaque manche" },
+    { key = "b_blue", name = "Deck bleu", desc = "+1 main à chaque manche" },
+    { key = "b_yellow", name = "Deck jaune", desc = "Commence avec 10 $ de plus" },
+    { key = "b_green", name = "Deck vert", desc = "Fin de manche : 2 $ par main et 1 $ par défausse restantes, pas d'intérêts" },
+    { key = "b_black", name = "Deck noir", desc = "+1 emplacement de joker, -1 main à chaque manche" },
+    { key = "b_magic", name = "Deck magique", desc = "Commence avec le bon Boule de cristal et 2 cartes Le Fou" },
+    { key = "b_nebula", name = "Deck nébuleuse", desc = "Commence avec le bon Télescope, -1 emplacement de consommable" },
+    { key = "b_ghost", name = "Deck fantôme", desc = "Cartes spectrales en boutique, commence avec une carte Hex" },
+    { key = "b_abandoned", name = "Deck abandonné", desc = "Commence sans figures (ni Valets, ni Dames, ni Rois)" },
+    { key = "b_checkered", name = "Deck à damier", desc = "Commence avec 26 Piques et 26 Coeurs" },
+    { key = "b_zodiac", name = "Deck zodiaque", desc = "Commence avec les bons Marchand de tarots, Marchand de planètes et Surstock" },
+    { key = "b_painted", name = "Deck peint", desc = "+2 cartes en main, -1 emplacement de joker" },
+    { key = "b_anaglyph", name = "Deck anaglyphe", desc = "Gagne une étiquette Double après chaque Boss vaincu" },
+    { key = "b_plasma", name = "Deck plasma", desc = "Équilibre jetons et multi au calcul du score, blinds x2" },
+    { key = "b_erratic", name = "Deck erratique", desc = "Rangs et couleurs des cartes tirés au hasard" },
 }
+
+function B.deck_info(key)
+    for _, d in ipairs(B.DECKS) do
+        if d.key == key then return d end
+    end
+    return B.DECKS[1]
+end
 
 function B.deck_name(key)
     local ok, name = pcall(localize, { type = "name_text", set = "Back", key = key })
@@ -96,33 +110,28 @@ function B.save_config()
     pcall(SMODS.save_mod_config, B.mod)
 end
 
-local NOTIF_COLOURS = { life_lost = "RED", eliminated = "BLACK", info = "BLUE" }
-
 function B.notify(text, kind)
     table.insert(st.log, text)
     while #st.log > 5 do table.remove(st.log, 1) end
     table.insert(notif_queue, { text = text, kind = kind or "info" })
 end
 
+-- Les notifications s'affichent dans le panneau des joueurs (jamais par-dessus les cartes).
 local function show_next_notification(dt)
     notif_timer = notif_timer - dt
-    if notif_timer > 0 or #notif_queue == 0 then return end
-    if G.STAGE ~= G.STAGES.RUN or not G.play then
-        notif_queue = {} -- hors d'une run, le journal du lobby suffit
+    if notif_timer > 0 then return end
+    if G.STAGE ~= G.STAGES.RUN then
+        notif_queue, st.flash = {}, nil -- hors d'une run, le journal du lobby suffit
         return
     end
-    local n = table.remove(notif_queue, 1)
-    attention_text({
-        text = n.text,
-        scale = 0.45,
-        hold = 3,
-        align = "cm",
-        offset = { x = 0, y = -2.7 },
-        major = G.play,
-        backdrop_colour = G.C[NOTIF_COLOURS[n.kind] or "BLUE"],
-    })
-    play_sound(n.kind == "life_lost" and "cancel" or "timpani", 1, 0.6)
-    notif_timer = 2.5
+    if #notif_queue == 0 then
+        if st.flash then st.flash, st.hud_dirty = nil, true end
+        return
+    end
+    st.flash = table.remove(notif_queue, 1)
+    st.hud_dirty = true
+    play_sound(st.flash.kind == "life_lost" and "cancel" or "timpani", 1, 0.6)
+    notif_timer = 3.5
 end
 
 -- ---------- connexion ----------

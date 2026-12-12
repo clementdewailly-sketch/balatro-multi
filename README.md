@@ -1,4 +1,4 @@
-# Balatro Multi 0.2.0
+# Balatro Multi 0.2.1
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -31,7 +31,7 @@ Réglages de l'hôte (visibles par tous, modifiables seulement par lui) :
 
 Changer un réglage remet tout le monde à « pas prêt ». La partie démarre quand tous les joueurs, hôte compris, sont prêts.
 
-En jeu, le panneau à droite montre en direct ce que fait chaque joueur : ante, blind, score, boutique ou attente du Boss.
+En jeu, le panneau sous les consommables montre en direct ce que fait chaque joueur : ante, blind, score, boutique ou attente du Boss.
 Le bouton « - » le replie, et **TAB** (ou le bouton TAB) ouvre le tableau complet.
 
 ## Publier une version

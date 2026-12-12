@@ -164,9 +164,32 @@ end
 
 -- ---------- lignes de joueurs ----------
 
--- Position du panneau des joueurs en jeu (à droite de l'écran).
-local HUD_ALIGN, HUD_OFFSET = "cri", { x = -0.2, y = -0.4 }
-local HUD_MAX = 5
+local HUD_MAX = 8
+local NOTIF_COLOURS = { life_lost = "RED", eliminated = "L_BLACK", info = "BLUE" }
+
+-- Coupe un texte trop long pour une largeur donnée (estimation large, pour ne jamais déborder).
+local function fit(text, width, scale)
+    local max = math.max(math.floor(width / (scale * 0.55)), 4)
+    text = tostring(text)
+    if #text <= max then return text end
+    return text:sub(1, max - 3) .. "..."
+end
+
+-- Découpe un texte en lignes qui tiennent dans la largeur.
+local function wrap(text, width, scale)
+    local max = math.max(math.floor(width / (scale * 0.55)), 8)
+    local lines, line = {}, ""
+    for word in tostring(text):gmatch("%S+") do
+        if line ~= "" and #line + 1 + #word > max then
+            lines[#lines + 1] = line
+            line = word
+        else
+            line = (line == "") and word or (line .. " " .. word)
+        end
+    end
+    if line ~= "" then lines[#lines + 1] = line end
+    return lines
+end
 
 local function small_button(label, func, colour, w)
     return C({ UIBox_button({
@@ -276,6 +299,36 @@ local function setting_row(label, value, colour, desc, prev_func, next_func)
     return R({ C(rows) }, { padding = 0.03 })
 end
 
+-- Description du deck : le texte du jeu lui-même (dans la langue du joueur), sinon un résumé en français.
+local function deck_description(key)
+    local ok, node = pcall(function()
+        local center = G.P_CENTERS[key]
+        -- On montre l'effet même si le deck n'est pas encore débloqué sur ce profil.
+        local shown = setmetatable({ unlocked = true, discovered = true }, { __index = center })
+        local box = UIBox({ definition = Back(center):generate_UI(shown), config = { offset = { x = 0, y = 0 } } })
+        return { n = G.UIT.O, config = { object = box } }
+    end)
+    if ok and node then return R({ node }, { minh = 1.2 }) end
+    local rows = {}
+    for _, line in ipairs(wrap(B.deck_info(key).desc, 6, 0.34)) do
+        rows[#rows + 1] = R({ T(line, 0.34, G.C.UI.TEXT_DARK or G.C.BLACK) })
+    end
+    return R({ C(rows, { r = 0.1, colour = G.C.WHITE, padding = 0.1, minw = 6, minh = 1.2 }) })
+end
+
+local function deck_panel(me)
+    local key = me.deck or "b_red"
+    return panel({
+        R({ T("TON DECK", 0.38, G.C.GOLD) }, { padding = 0.04 }),
+        R({
+            small_button("<", "bmulti_deck_prev", G.C.BLUE),
+            pill(B.deck_name(key), G.C.BLUE, 0.4, 4.2),
+            small_button(">", "bmulti_deck_next", G.C.BLUE),
+        }, { padding = 0.03 }),
+        deck_description(key),
+    }, 7.5)
+end
+
 local function settings_panel()
     local st = B.state
     local diff = B.difficulty(st.difficulty)
@@ -315,11 +368,7 @@ function ui.open_lobby()
     end
     local total = #st.players
 
-    local actions = {
-        small_button("<", "bmulti_deck_prev", G.C.BLUE),
-        pill(B.deck_name(me.deck or "b_red"), G.C.BLUE, 0.38, 3),
-        small_button(">", "bmulti_deck_next", G.C.BLUE),
-    }
+    local actions = {}
     if st.mode == "teams" then
         actions[#actions + 1] = button("Équipe " .. (TEAM_NAMES[me.team] or "?"), "bmulti_cycle_team", team_colour(me.team), 2.8)
     end
@@ -334,7 +383,7 @@ function ui.open_lobby()
         title("LOBBY"),
         R({
             C({ list_panel("JOUEURS  " .. total .. "/8", rows, 8.6) }, { align = "tm" }),
-            C({ settings_panel() }, { align = "tm" }),
+            C({ deck_panel(me), settings_panel() }, { align = "tm" }),
         }, { align = "tm" }),
         R(actions, { padding = 0.08 }),
     }
@@ -408,6 +457,51 @@ function ui.remove_hud()
     end
 end
 
+-- Place libre sous les consommables, au-dessus du deck : le panneau ne sort jamais de là.
+local function hud_space()
+    local c, d = G.consumeables, G.deck
+    if not (c and c.T and d and d.T) then return end
+    return c.T.w, d.T.y - (c.T.y + c.T.h) - 0.5
+end
+
+local function hud_definition(n_players, width)
+    local st = B.state
+    local inner = width - 0.3
+    local rows = { R({
+        C({ T("JOUEURS", 0.32, G.C.GOLD) }, { align = "cl", minw = inner - 1.6 }),
+        small_button("TAB", "bmulti_open_scores", G.C.BLUE, 0.8),
+        small_button(st.hud_collapsed and "+" or "-", "bmulti_toggle_hud", G.C.L_BLACK, 0.5),
+    }, { align = "cm" }) }
+    if st.flash then
+        local lines = {}
+        for _, line in ipairs(wrap(st.flash.text, inner - 0.2, 0.26)) do
+            lines[#lines + 1] = R({ T(line, 0.26, G.C.WHITE) }, { align = "cl" })
+        end
+        rows[#rows + 1] = R({ C(lines, { align = "cl", minw = inner, padding = 0.05, r = 0.06,
+            colour = G.C[NOTIF_COLOURS[st.flash.kind] or "BLUE"] }) }, { padding = 0.02 })
+    end
+    local list = sorted_players(true)
+    for i = 1, math.min(n_players, #list) do
+        local p = list[i]
+        local text, colour = live_text(p)
+        rows[#rows + 1] = R({
+            team_badge(p),
+            C({
+                R({ T(fit(p.name, inner - 1.0, 0.3), 0.3, p.id == st.id and G.C.GOLD or G.C.UI.TEXT_LIGHT) }, { align = "cl" }),
+                R({ T(fit(text, inner - 1.0, 0.24), 0.24, colour) }, { align = "cl" }),
+            }, { align = "cl", minw = inner - 0.9, padding = 0.03 }),
+            pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.28, 0.4),
+        }, { padding = 0.03, r = 0.06, colour = G.C.L_BLACK })
+    end
+    if not st.hud_collapsed and n_players < #list then
+        rows[#rows + 1] = R({ T("+ " .. (#list - n_players) .. " autres (TAB)", 0.24, G.C.UI.TEXT_INACTIVE) })
+    end
+    local bg = { G.C.BLACK[1], G.C.BLACK[2], G.C.BLACK[3], 0.85 }
+    return { n = G.UIT.ROOT, config = { align = "cm", colour = G.C.CLEAR }, nodes = {
+        C(rows, { r = 0.1, colour = bg, padding = 0.08, emboss = 0.05, minw = width }),
+    } }
+end
+
 function ui.update_hud(dt)
     local st = B.state
     local visible = B.net.status == "online" and st.in_game and G.STAGE == G.STAGES.RUN
@@ -417,40 +511,21 @@ function ui.update_hud(dt)
     end
     hud_timer = hud_timer - (dt or 0)
     if G.BMULTI_HUD and (not st.hud_dirty or hud_timer > 0) then return end
+    local width, height = hud_space()
+    if not width then return end
     hud_timer, st.hud_dirty = 0.4, false
 
-    local rows = { R({
-        C({ T("JOUEURS", 0.34, G.C.GOLD) }, { align = "cl", minw = 1.8 }),
-        small_button("TAB", "bmulti_open_scores", G.C.BLUE, 0.9),
-        small_button(st.hud_collapsed and "+" or "-", "bmulti_toggle_hud", G.C.L_BLACK, 0.5),
-    }, { align = "cm" }) }
-    if not st.hud_collapsed then
-        local list = sorted_players(true)
-        for i, p in ipairs(list) do
-            if i > HUD_MAX then break end
-            local text, colour = live_text(p)
-            rows[#rows + 1] = R({
-                team_badge(p),
-                C({
-                    R({ T(p.name, 0.3, p.id == st.id and G.C.GOLD or G.C.UI.TEXT_LIGHT) }, { align = "cl" }),
-                    R({ T(text, 0.24, colour) }, { align = "cl" }),
-                }, { align = "cl", minw = 3.1, padding = 0.03 }),
-                pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.28, 0.4),
-            }, { padding = 0.03, r = 0.06, colour = G.C.L_BLACK })
-        end
-        if #list > HUD_MAX then
-            rows[#rows + 1] = R({ T("+ " .. (#list - HUD_MAX) .. " autres (TAB)", 0.24, G.C.UI.TEXT_INACTIVE) })
-        end
+    -- On retire des joueurs tant que le panneau est plus haut que la place disponible.
+    local n = st.hud_collapsed and 0 or math.min(#st.players, HUD_MAX)
+    while true do
+        ui.remove_hud()
+        G.BMULTI_HUD = UIBox({
+            definition = hud_definition(n, width),
+            config = { align = "bm", offset = { x = 0, y = 0.2 }, major = G.consumeables, bond = "Weak" },
+        })
+        if n == 0 or G.BMULTI_HUD.T.h <= height then break end
+        n = n - 1
     end
-
-    ui.remove_hud()
-    local bg = { G.C.BLACK[1], G.C.BLACK[2], G.C.BLACK[3], 0.85 }
-    G.BMULTI_HUD = UIBox({
-        definition = { n = G.UIT.ROOT, config = { align = "cm", colour = G.C.CLEAR }, nodes = {
-            C(rows, { r = 0.1, colour = bg, padding = 0.08, emboss = 0.05 }),
-        } },
-        config = { align = HUD_ALIGN, offset = HUD_OFFSET, major = G.ROOM_ATTACH, bond = "Weak" },
-    })
 end
 
 -- ---------- écran : fin de partie ----------
