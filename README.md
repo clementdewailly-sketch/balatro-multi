@@ -1,4 +1,4 @@
-# Balatro Multi 0.7.0
+# Balatro Multi 0.7.1
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.

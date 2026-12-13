@@ -21,7 +21,7 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.7.0";
+const VERSION: &str = "0.7.1";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 256 * 1024;

@@ -33,12 +33,13 @@ local function C(nodes, cfg)
 end
 
 local refreshing = false -- vrai quand on met à jour un écran déjà ouvert
+local compact = 0        -- 0 : complet ; 1 : sans descriptions ni journal ; 2 : aussi sans texte du deck
 
 local function title(text)
     return R({ { n = G.UIT.O, config = { object = DynaText({
         string = { text }, colours = { G.C.WHITE }, shadow = true, bump = not refreshing,
-        scale = 0.75, pop_in = (not refreshing) and 0.1 or nil, silent = true,
-    }) } } }, { padding = 0.1 })
+        scale = compact > 0 and 0.55 or 0.7, pop_in = (not refreshing) and 0.1 or nil, silent = true,
+    }) } } }, { padding = compact > 0 and 0.02 or 0.06 })
 end
 
 local function button(label, func, colour, w)
@@ -79,6 +80,22 @@ local function open(name, contents, back)
         ui.current = name
         G.FUNCS.overlay_menu({ definition = definition })
     end
+end
+
+-- La fenêtre ouverte tient-elle dans l'écran ?
+local function fits()
+    if not (G.OVERLAY_MENU and G.OVERLAY_MENU.T and G.ROOM and G.ROOM.T) then return true end
+    return G.OVERLAY_MENU.T.h <= G.ROOM.T.h - 0.3
+end
+
+-- Ouvre un écran en le compactant tant qu'il dépasse de l'écran.
+local function open_fitting(name, build, back)
+    for level = 0, 2 do
+        compact = level
+        open(name, build(), back)
+        if fits() then break end
+    end
+    compact = 0
 end
 
 -- Construit l'écran en mode "mise à jour" (titre sans animation d'apparition).
@@ -319,9 +336,9 @@ local function setting_row(label, value, colour, desc, prev_func, next_func)
     if host then cells[#cells + 1] = small_button("<", prev_func) end
     cells[#cells + 1] = pill(value, colour, 0.38, 2.8)
     if host then cells[#cells + 1] = small_button(">", next_func) end
-    local rows = { R(cells, { padding = 0.03 }) }
-    if desc then rows[#rows + 1] = R({ T(desc, 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.02 }) end
-    return R({ C(rows) }, { padding = 0.03 })
+    local rows = { R(cells, { padding = 0.02 }) }
+    if desc and compact == 0 then rows[#rows + 1] = R({ T(desc, 0.26, G.C.UI.TEXT_INACTIVE) }) end
+    return R({ C(rows) }, { padding = 0.02 })
 end
 
 -- Description du deck : le texte du jeu lui-même (dans la langue du joueur), sinon un résumé en français.
@@ -343,15 +360,23 @@ end
 
 local function deck_panel(me)
     local key = me.deck or "b_red"
-    return panel({
-        R({ T("TON DECK", 0.38, G.C.GOLD) }, { padding = 0.04 }),
+    local rows = {
         R({
+            C({ T("TON DECK", 0.36, G.C.GOLD) }, { align = "cl", minw = 2 }),
             small_button("<", "bmulti_deck_prev", G.C.BLUE),
-            pill(B.deck_name(key), G.C.BLUE, 0.4, 4.2),
+            pill(B.deck_name(key), G.C.BLUE, 0.38, 4),
             small_button(">", "bmulti_deck_next", G.C.BLUE),
-        }, { padding = 0.03 }),
-        deck_description(key),
-    }, 7.5)
+        }, { padding = 0.02 }),
+    }
+    if compact < 2 then rows[#rows + 1] = deck_description(key) end
+    return panel(rows, 8.6)
+end
+
+-- Derniers événements, dans une zone de hauteur fixe : la fenêtre ne grandit jamais.
+local function log_panel(minw)
+    local rows = log_rows()
+    if #rows == 0 then rows[1] = R({ T("Aucun événement pour l'instant", 0.28, G.C.UI.TEXT_INACTIVE) }) end
+    return R({ C(rows, { align = "tl", r = 0.08, colour = G.C.L_BLACK, padding = 0.06, minw = minw, minh = 0.9 }) }, { padding = 0.03 })
 end
 
 local function settings_panel()
@@ -376,7 +401,7 @@ local function settings_panel()
             "bmulti_toggle_team_jokers", "bmulti_toggle_team_jokers"))
     end
     if not B.is_host() then
-        rows[#rows + 1] = R({ T("Seul l'hôte peut modifier les paramètres", 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
+        rows[#rows + 1] = R({ T("Seul l'hôte peut modifier les paramètres", 0.26, G.C.UI.TEXT_INACTIVE) }, { padding = 0.03 })
     end
     return panel(rows, 7.5)
 end
@@ -391,8 +416,7 @@ local function address_row()
                 pill(st.salon, G.C.GREEN, 0.45, 4.6),
                 small_button("Copier", "bmulti_copy_addr", G.C.ORANGE, 1.4),
             }),
-            R({ T("Tes amis collent ce code dans Rejoindre. Rien à ouvrir sur la box.", 0.26, G.C.UI.TEXT_INACTIVE) }),
-        }) }, { padding = 0.06 })
+        }) }, { padding = 0.04 })
     end
     if st.net_state == "failed" then
         local rows = {}
@@ -415,22 +439,28 @@ end
 function ui.open_lobby()
     local st = B.state
     if st.id == nil then return end
-    local host = B.is_host()
-    local me = B.me() or {}
 
     if st.phase == "in_game" then
-        local contents = { title("PARTIE EN COURS"), score_table() }
-        if st.resume_pending then
-            -- Revenu après une déconnexion, depuis le menu principal.
-            contents[#contents + 1] = R({ T("Ta place t'attend : ferme cette fenêtre et clique sur Continuer pour reprendre ta run.", 0.32, G.C.GOLD) }, { padding = 0.05 })
-            contents[#contents + 1] = R({ button("Abandonner ma partie", "bmulti_forfeit", G.C.RED, 4) }, { padding = 0.05 })
-        else
-            contents[#contents + 1] = R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 })
-        end
-        for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
-        return open("lobby", contents, "bmulti_leave")
+        return open_fitting("lobby", function()
+            local contents = { title("PARTIE EN COURS"), score_table() }
+            if st.resume_pending then
+                -- Revenu après une déconnexion, depuis le menu principal.
+                contents[#contents + 1] = R({ T("Ta place t'attend : ferme cette fenêtre et clique sur Continuer pour reprendre ta run.", 0.32, G.C.GOLD) }, { padding = 0.05 })
+                contents[#contents + 1] = R({ button("Abandonner ma partie", "bmulti_forfeit", G.C.RED, 4) }, { padding = 0.05 })
+            else
+                contents[#contents + 1] = R({ T("Attends la fin de la partie pour rejouer.", 0.35, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 })
+            end
+            if compact == 0 then contents[#contents + 1] = log_panel(19) end
+            return contents
+        end, "bmulti_leave")
     end
+    open_fitting("lobby", ui.lobby_contents, "bmulti_leave")
+end
 
+function ui.lobby_contents()
+    local st = B.state
+    local host = B.is_host()
+    local me = B.me() or {}
     local rows, ready_count = {}, 0
     for _, p in ipairs(sorted_players(false)) do
         rows[#rows + 1] = lobby_row(p)
@@ -449,25 +479,21 @@ function ui.open_lobby()
             "bmulti_start", all_ready and G.C.GREEN or G.C.L_BLACK, 3.6)
     end
 
+    -- Deux colonnes équilibrées : joueurs + deck à gauche, paramètres + journal à droite.
+    local left = { list_panel("JOUEURS  " .. total .. "/8", rows, 8.6), deck_panel(me) }
+    local right = { settings_panel() }
+    if compact == 0 then right[#right + 1] = log_panel(7.5) end
+
     local contents = {
         title("LOBBY"),
-        R({
-            C({ list_panel("JOUEURS  " .. total .. "/8", rows, 8.6) }, { align = "tm" }),
-            C({ deck_panel(me), settings_panel() }, { align = "tm" }),
-        }, { align = "tm" }),
-        R(actions, { padding = 0.08 }),
+        R({ C(left, { align = "tm" }), C(right, { align = "tm" }) }, { align = "tm" }),
+        R(actions, { padding = 0.05 }),
+        address_row(),
     }
-    if host then
-        contents[#contents + 1] = R({
-            T("Même Wi-Fi : ", 0.28, G.C.UI.TEXT_INACTIVE),
-            T(B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.28, G.C.UI.TEXT_INACTIVE),
-        })
-    else
-        contents[#contents + 1] = R({ T("La partie commence quand l'hôte lance, une fois tout le monde prêt.", 0.3, G.C.UI.TEXT_INACTIVE) })
+    if host and compact == 0 then
+        contents[#contents + 1] = R({ T("Même Wi-Fi : " .. B.net.local_ip() .. ":" .. tostring(B.cfg.port), 0.26, G.C.UI.TEXT_INACTIVE) })
     end
-    contents[#contents + 1] = address_row()
-    for _, row in ipairs(log_rows()) do contents[#contents + 1] = row end
-    open("lobby", contents, "bmulti_leave")
+    return contents
 end
 
 -- ---------- écran : scores (TAB en jeu) ----------
