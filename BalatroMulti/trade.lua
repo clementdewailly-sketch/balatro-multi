@@ -1,8 +1,9 @@
 -- Échanges de jokers et de consommables entre joueurs.
 --
 -- 1. L'expéditeur sélectionne une carte et la propose à un joueur (avec un aperçu).
--- 2. Le destinataire accepte ou refuse.
--- 3. Si c'est accepté, l'expéditeur retire la carte et l'envoie ; le destinataire la pose.
+-- 2. Le destinataire peut l'accepter en cadeau, la refuser, ou proposer une de ses cartes en retour.
+-- 3. Une contre-offre doit à son tour être acceptée par l'expéditeur : c'est un échange 1 contre 1.
+-- 4. Chacun retire sa carte ; le serveur la garde en dépôt jusqu'à ce que les deux aient donné.
 -- Les cartes ne bougent qu'en boutique ou au choix du blind, jamais en plein calcul de score.
 local B = BMULTI
 local net, st = B.net, B.state
@@ -12,6 +13,8 @@ B.trade = trade
 local function reset()
     st.offers_in = {}       -- offres reçues : { id, from_name, kind, name, card }
     st.offer_out = nil      -- notre offre : { id, sort_id, kind, name, to_name, confirmed }
+    st.counters_in = {}     -- contre-offres reçues pour notre offre : { id, from_name, kind, name, card }
+    st.counter_out = nil    -- notre carte proposée en retour : { id, sort_id, kind, name, to_name, confirmed }
     st.incoming_cards = {}  -- cartes reçues, posées dès qu'on est hors combat
     st.trade_selected = nil
 end
@@ -66,8 +69,24 @@ function trade.can_send(card)
     if not trade.kind_of(card) then return false end
     if not trade.safe() then return false, "Échanges en boutique ou au choix du blind" end
     if card.ability and card.ability.eternal then return false, "Carte éternelle : impossible à donner" end
-    if st.offer_out then return false, "Une offre est déjà en attente" end
+    if st.offer_out or st.counter_out then return false, "Un échange est déjà en cours" end
     return true
+end
+
+-- Nos cartes qu'on peut proposer en retour.
+function trade.my_cards()
+    local list = {}
+    for _, area in ipairs(areas()) do
+        for _, c in ipairs(area and area.cards or {}) do
+            if trade.kind_of(c) and not (c.ability and c.ability.eternal) then list[#list + 1] = c end
+        end
+    end
+    return list
+end
+
+-- Place pour recevoir une carte de type `kind` en donnant une carte de type `giving` (ou rien).
+function trade.room_for_swap(kind, data, giving)
+    return giving == kind or trade.has_room(kind, data)
 end
 
 -- ---------- transport ----------
@@ -157,6 +176,13 @@ function trade.offer(card, to_id)
     st.hud_dirty = true
 end
 
+local function remove_from(list, id)
+    for i, o in ipairs(list) do
+        if o.id == id then return table.remove(list, i) end
+    end
+end
+
+-- Réponse à une offre : accepter en cadeau ou refuser.
 function trade.answer(offer, accept)
     if accept then
         local data = trade.unpack(offer.card)
@@ -172,10 +198,37 @@ function trade.answer(offer, accept)
     st.hud_dirty = true
 end
 
--- Échange accepté : on retire la carte et on l'envoie.
-local function give_now()
-    local o = st.offer_out
-    st.offer_out = nil
+-- Proposer une de nos cartes en retour : l'expéditeur devra accepter l'échange.
+function trade.counter(offer, card)
+    if not trade.safe() then return B.notify("Échanges en boutique ou au choix du blind", "life_lost") end
+    if card.ability and card.ability.eternal then return B.notify("Carte éternelle : impossible à donner", "life_lost") end
+    local kind = trade.kind_of(card)
+    if not trade.room_for_swap(offer.kind, trade.unpack(offer.card), kind) then
+        return B.notify("Pas de place pour recevoir cette carte", "life_lost")
+    end
+    local ok, packed = pcall(trade.pack, card)
+    if not ok then return B.notify("Impossible de préparer cette carte", "life_lost") end
+    local name = trade.card_name(card)
+    remove_from(st.offers_in, offer.id)
+    st.counter_out = { id = offer.id, sort_id = card.sort_id, kind = kind, name = name, to_name = offer.from_name, wanted = offer.name }
+    net.send({ type = "trade_counter", id = offer.id, kind = kind, name = name, card = packed })
+    st.hud_dirty = true
+end
+
+-- L'expéditeur répond à la contre-offre.
+function trade.answer_counter(counter, accept)
+    local mine = st.offer_out
+    if accept and mine and not trade.room_for_swap(counter.kind, trade.unpack(counter.card), mine.kind) then
+        return B.notify("Pas de place pour recevoir cette carte", "life_lost")
+    end
+    remove_from(st.counters_in, counter.id)
+    if not accept and mine and mine.id == counter.id then st.offer_out = nil end
+    net.send({ type = "trade_counter_answer", id = counter.id, accept = accept })
+    st.hud_dirty = true
+end
+
+-- Échange accepté : on retire notre carte et on l'envoie (le serveur la garde en dépôt).
+local function give_now(o)
     st.hud_dirty = true
     local card = find_card(o.sort_id)
     local ok, packed = false, nil
@@ -189,6 +242,13 @@ local function give_now()
     B.notify(o.name .. " envoyé à " .. (o.to_name or "?"), "info")
 end
 
+local function clear_pending(id)
+    if st.offer_out and st.offer_out.id == id then st.offer_out = nil end
+    if st.counter_out and st.counter_out.id == id then st.counter_out = nil end
+    remove_from(st.offers_in, id)
+    remove_from(st.counters_in, id)
+end
+
 -- ---------- messages du serveur ----------
 
 function trade.on_message(msg)
@@ -198,22 +258,30 @@ function trade.on_message(msg)
         B.notify(msg.from_name .. " te propose " .. msg.name .. " (panneau des joueurs)", "info")
     elseif t == "trade_sent" and st.offer_out then
         st.offer_out.id, st.offer_out.to_name = msg.id, msg.to_name
-    elseif t == "trade_confirm" and st.offer_out and st.offer_out.id == msg.id then
-        st.offer_out.confirmed = true
-    elseif t == "trade_refused" then
-        if st.offer_out and st.offer_out.id == msg.id then st.offer_out = nil end
-        B.notify(msg.by .. " a refusé " .. msg.name, "life_lost")
-    elseif t == "trade_cancelled" then
-        if st.offer_out and st.offer_out.id == msg.id then st.offer_out = nil end
-        for i, o in ipairs(st.offers_in) do
-            if o.id == msg.id then table.remove(st.offers_in, i) break end
+    elseif t == "trade_counter" then
+        table.insert(st.counters_in, msg)
+        B.notify(msg.from_name .. " propose " .. msg.name .. " en échange", "info")
+    elseif t == "trade_confirm" then
+        local mine = (msg.role == "to") and st.counter_out or st.offer_out
+        if mine and mine.id == msg.id then
+            mine.confirmed = true
+            mine.to_name = msg.to_name
         end
+    elseif t == "trade_refused" then
+        clear_pending(msg.id)
+        B.notify(msg.by .. " a refusé l'échange (" .. msg.name .. ")", "life_lost")
+    elseif t == "trade_cancelled" then
+        clear_pending(msg.id)
         B.notify("Échange annulé : " .. msg.name, "life_lost")
     elseif t == "trade_receive" then
+        if msg.returned then msg.from_name = "l'échange annulé (carte rendue)" end
         table.insert(st.incoming_cards, msg)
     end
     st.hud_dirty = true
-    if B.ui.current == "trade_offer" and #st.offers_in == 0 and G.OVERLAY_MENU then G.FUNCS.bmulti_close() end
+    local screen = B.ui.current
+    if G.OVERLAY_MENU and ((screen == "trade_offer" and #st.offers_in == 0) or (screen == "trade_counter" and #st.counters_in == 0)) then
+        G.FUNCS.bmulti_close()
+    end
 end
 
 -- Une erreur du serveur juste après une offre : l'offre n'est pas partie.
@@ -234,7 +302,13 @@ function trade.tick()
         st.hud_dirty = true
     end
     if not trade.safe() then return end
-    if st.offer_out and st.offer_out.confirmed then give_now() end
+    for _, key in ipairs({ "offer_out", "counter_out" }) do
+        local o = st[key]
+        if o and o.confirmed then
+            st[key] = nil
+            give_now(o)
+        end
+    end
     while #st.incoming_cards > 0 do
         local ok, err = pcall(place, table.remove(st.incoming_cards, 1))
         if not ok then B.notify("Erreur en posant la carte reçue : " .. tostring(err), "life_lost") end

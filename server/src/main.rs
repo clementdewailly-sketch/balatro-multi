@@ -21,10 +21,12 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.6.0";
+const VERSION: &str = "0.7.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
-const MAX_LINE: usize = 64 * 1024;
+const MAX_LINE: usize = 256 * 1024;
+/// Nombre maximum de jokers partagés par joueur.
+const MAX_TEAM_JOKERS: usize = 30;
 /// Taille maximale d'une carte échangée (sauvegarde Balatro).
 const MAX_CARD: usize = 32 * 1024;
 
@@ -113,6 +115,13 @@ enum ClientMsg {
     TradeGive { id: u32, card: String },
     /// L'expéditeur n'a plus la carte (vendue, utilisée...).
     TradeCancel { id: u32 },
+    /// Le destinataire propose une de ses cartes en retour.
+    TradeCounter { id: u32, kind: String, name: String, card: String },
+    /// L'expéditeur accepte ou refuse la contre-offre.
+    TradeCounterAnswer { id: u32, accept: bool },
+    SetTeamJokers { on: bool },
+    /// Les jokers du joueur (sauvegardes Balatro), pour ses coéquipiers.
+    Jokers { cards: Vec<String> },
     Start,
     BossResult { ante: u32, score: f64 },
     BossReady { ante: u32 },
@@ -130,6 +139,10 @@ struct Offer {
     kind: String,
     name: String,
     accepted: bool,
+    /// Carte proposée en retour par le destinataire (échange 1 contre 1).
+    counter: Option<(String, String)>,
+    /// Cartes déjà retirées des jeux, gardées en dépôt jusqu'à ce que les deux aient donné.
+    gives: HashMap<u32, String>,
 }
 
 struct Player {
@@ -143,6 +156,8 @@ struct Player {
     ante: u32,
     last_score: f64,
     live: Live,
+    /// Ses jokers, partagés avec l'équipe.
+    jokers: Vec<String>,
     /// Déconnecté pendant la partie : il peut revenir avec le même pseudo.
     away: Option<Instant>,
     tx: UnboundedSender<String>,
@@ -159,6 +174,8 @@ struct Server {
     sync_boss: bool,
     /// Échanges de cartes autorisés pendant la partie.
     trades: bool,
+    /// Équipe / Coop : les jokers des coéquipiers comptent dans le score de chacun.
+    team_jokers: bool,
     offers: HashMap<u32, Offer>,
     next_offer: u32,
     phase: Phase,
@@ -195,6 +212,7 @@ impl Server {
             difficulty: "normal".into(),
             sync_boss: true,
             trades: true,
+            team_jokers: true,
             offers: HashMap::new(),
             next_offer: 1,
             phase: Phase::Lobby,
@@ -260,6 +278,7 @@ impl Server {
             "difficulty": self.difficulty,
             "sync_boss": self.sync_boss,
             "trades": self.trades,
+            "team_jokers": self.team_jokers,
             "host": self.host,
             "salon": self.salon,
             "net_state": self.net_state,
@@ -338,6 +357,7 @@ impl Server {
             }
             self.send_to(id, &json!({"type": "welcome", "id": id, "version": VERSION, "resumed": true}));
             self.event("info", format!("{name} est revenu dans la partie"));
+            self.send_team_jokers_to(id);
             self.after_change();
             self.sync();
             return Ok(id);
@@ -356,7 +376,7 @@ impl Server {
             id,
             Player {
                 id, name: clean.clone(), team, deck: "b_red".into(), ready: false,
-                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), away: None, tx,
+                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), jokers: Vec::new(), away: None, tx,
             },
         );
         if self.host.is_none() {
@@ -530,41 +550,110 @@ impl Server {
                     "kind": kind, "name": name, "card": card,
                 }));
                 self.send_to(id, &json!({"type": "trade_sent", "id": offer_id, "to_name": self.name_of(to), "name": name}));
-                self.offers.insert(offer_id, Offer { from: id, to, kind, name, accepted: false });
+                self.offers.insert(offer_id, Offer { from: id, to, kind, name, accepted: false, counter: None, gives: HashMap::new() });
             }
             ClientMsg::TradeAnswer { id: offer_id, accept } => {
+                // Réponse à un don (sans contrepartie).
                 let Some(o) = self.offers.get_mut(&offer_id) else { return };
-                if o.to != id || o.accepted {
+                if o.to != id || o.accepted || o.counter.is_some() {
                     return;
                 }
                 let (from, name) = (o.from, o.name.clone());
                 if accept {
                     o.accepted = true;
-                    self.send_to(from, &json!({"type": "trade_confirm", "id": offer_id, "to_name": self.name_of(id)}));
+                    self.send_to(from, &json!({"type": "trade_confirm", "id": offer_id, "role": "from", "to_name": self.name_of(id)}));
                 } else {
                     self.offers.remove(&offer_id);
                     self.send_to(from, &json!({"type": "trade_refused", "id": offer_id, "by": self.name_of(id), "name": name}));
                 }
             }
-            ClientMsg::TradeGive { id: offer_id, card } => {
-                let ok = self.offers.get(&offer_id).map(|o| o.from == id && o.accepted).unwrap_or(false);
-                if !ok || card.len() > MAX_CARD {
+            ClientMsg::TradeCounter { id: offer_id, kind, name, card } => {
+                let Some(o) = self.offers.get_mut(&offer_id) else { return };
+                if o.to != id || o.accepted || o.counter.is_some() {
                     return;
                 }
-                let o = self.offers.remove(&offer_id).unwrap();
-                let (from_name, to_name) = (self.name_of(id), self.name_of(o.to));
-                self.send_to(o.to, &json!({
-                    "type": "trade_receive", "id": offer_id, "from_name": from_name, "kind": o.kind, "name": o.name, "card": card,
+                if (kind != "joker" && kind != "consumable") || card.len() > MAX_CARD {
+                    return err(self, "Carte invalide.");
+                }
+                let name = clip(&name, 40);
+                o.counter = Some((kind.clone(), name.clone()));
+                let from = o.from;
+                let to_name = self.name_of(id);
+                self.send_to(from, &json!({
+                    "type": "trade_counter", "id": offer_id, "from_name": to_name, "kind": kind, "name": name, "card": card,
                 }));
-                self.event("info", format!("{from_name} a donné {} à {to_name}", o.name));
+                self.send_to(id, &json!({"type": "trade_counter_sent", "id": offer_id, "name": name}));
+            }
+            ClientMsg::TradeCounterAnswer { id: offer_id, accept } => {
+                let Some(o) = self.offers.get_mut(&offer_id) else { return };
+                if o.from != id || o.accepted || o.counter.is_none() {
+                    return;
+                }
+                let (to, counter_name) = (o.to, o.counter.clone().unwrap().1);
+                if accept {
+                    o.accepted = true;
+                    self.send_to(id, &json!({"type": "trade_confirm", "id": offer_id, "role": "from", "to_name": self.name_of(to)}));
+                    self.send_to(to, &json!({"type": "trade_confirm", "id": offer_id, "role": "to", "to_name": self.name_of(id)}));
+                } else {
+                    self.offers.remove(&offer_id);
+                    self.send_to(to, &json!({"type": "trade_refused", "id": offer_id, "by": self.name_of(id), "name": counter_name}));
+                }
+            }
+            ClientMsg::TradeGive { id: offer_id, card } => {
+                let Some(o) = self.offers.get_mut(&offer_id) else { return };
+                let giver_ok = o.from == id || (o.to == id && o.counter.is_some());
+                if !o.accepted || !giver_ok || o.gives.contains_key(&id) || card.len() > MAX_CARD {
+                    return;
+                }
+                o.gives.insert(id, card);
+                // Don : on transmet tout de suite. Échange : on attend que les deux aient donné.
+                let complete = o.gives.contains_key(&o.from) && (o.counter.is_none() || o.gives.contains_key(&o.to));
+                if !complete {
+                    return;
+                }
+                let mut o = self.offers.remove(&offer_id).unwrap();
+                let (from_name, to_name) = (self.name_of(o.from), self.name_of(o.to));
+                let from_card = o.gives.remove(&o.from).unwrap();
+                self.send_to(o.to, &json!({
+                    "type": "trade_receive", "id": offer_id, "from_name": from_name, "kind": o.kind, "name": o.name, "card": from_card,
+                }));
+                match o.counter.take() {
+                    None => self.event("info", format!("{from_name} a donné {} à {to_name}", o.name)),
+                    Some((kind, name)) => {
+                        let to_card = o.gives.remove(&o.to).unwrap();
+                        self.send_to(o.from, &json!({
+                            "type": "trade_receive", "id": offer_id, "from_name": to_name, "kind": kind, "name": name, "card": to_card,
+                        }));
+                        self.event("info", format!("{from_name} et {to_name} ont échangé {} contre {name}", o.name));
+                    }
+                }
             }
             ClientMsg::TradeCancel { id: offer_id } => {
-                let Some(o) = self.offers.get(&offer_id) else { return };
-                if o.from != id {
+                let ok = self.offers.get(&offer_id).map(|o| o.from == id || o.to == id).unwrap_or(false);
+                if ok {
+                    self.drop_offer(offer_id);
+                }
+            }
+            ClientMsg::SetTeamJokers { on } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer les jokers d'équipe.");
+                }
+                self.team_jokers = on;
+                self.settings_changed();
+            }
+            ClientMsg::Jokers { cards } => {
+                if self.phase != Phase::InGame || self.mode == Mode::Ffa || !self.team_jokers {
                     return;
                 }
-                let o = self.offers.remove(&offer_id).unwrap();
-                self.send_to(o.to, &json!({"type": "trade_cancelled", "id": offer_id, "name": o.name, "from_name": self.name_of(id)}));
+                if cards.len() > MAX_TEAM_JOKERS || cards.iter().any(|c| c.len() > MAX_CARD) {
+                    return;
+                }
+                let Some(p) = self.players.get_mut(&id) else { return };
+                if !p.alive {
+                    return;
+                }
+                p.jokers = cards;
+                self.share_jokers(id);
             }
             ClientMsg::Start => {
                 if !is_host {
@@ -679,6 +768,7 @@ impl Server {
             p.ante = 1;
             p.last_score = 0.0;
             p.live = Live::default();
+            p.jokers.clear();
         }
         if self.mode != Mode::Ffa {
             let teams: Vec<u8> = self.players.values().map(|p| p.team).collect();
@@ -696,6 +786,46 @@ impl Server {
         }));
         self.sync();
         Ok(())
+    }
+
+    /// Annule une offre : chacun est prévenu, et une carte déjà en dépôt est rendue à son propriétaire.
+    fn drop_offer(&mut self, offer_id: u32) {
+        let Some(o) = self.offers.remove(&offer_id) else { return };
+        let names = [(o.from, o.kind.clone(), o.name.clone())]
+            .into_iter()
+            .chain(o.counter.clone().map(|(k, n)| (o.to, k, n)));
+        for (owner, kind, name) in names {
+            if let Some(card) = o.gives.get(&owner) {
+                self.send_to(owner, &json!({
+                    "type": "trade_receive", "id": offer_id, "from_name": "échange annulé", "kind": kind, "name": name,
+                    "card": card, "returned": true,
+                }));
+            }
+        }
+        for who in [o.from, o.to] {
+            self.send_to(who, &json!({"type": "trade_cancelled", "id": offer_id, "name": o.name}));
+        }
+    }
+
+    /// Envoie les jokers d'un joueur à ses coéquipiers présents.
+    fn share_jokers(&self, id: u32) {
+        let Some(p) = self.players.get(&id) else { return };
+        let msg = json!({"type": "team_jokers", "id": id, "name": p.name, "cards": p.jokers});
+        for mate in self.players.values() {
+            if mate.id != id && mate.team == p.team && mate.away.is_none() {
+                let _ = mate.tx.send(msg.to_string());
+            }
+        }
+    }
+
+    /// Un joueur (re)vient : il reçoit les jokers de toute son équipe.
+    fn send_team_jokers_to(&self, id: u32) {
+        let Some(me) = self.players.get(&id) else { return };
+        for mate in self.players.values() {
+            if mate.id != id && mate.team == me.team && mate.alive && !mate.jokers.is_empty() {
+                self.send_to(id, &json!({"type": "team_jokers", "id": mate.id, "name": mate.name, "cards": mate.jokers}));
+            }
+        }
     }
 
     /// Un réglage de l'hôte a changé : chacun doit revalider "prêt".
@@ -717,10 +847,13 @@ impl Server {
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
-            let o = self.offers.remove(&k).unwrap();
-            for who in [o.from, o.to] {
-                self.send_to(who, &json!({"type": "trade_cancelled", "id": k, "name": o.name, "from_name": ""}));
-            }
+            self.drop_offer(k);
+        }
+        // Les jokers d'un joueur éliminé ne comptent plus pour son équipe.
+        let gone: Vec<u32> = self.players.values().filter(|p| !p.alive && !p.jokers.is_empty()).map(|p| p.id).collect();
+        for id in gone {
+            self.players.get_mut(&id).unwrap().jokers.clear();
+            self.share_jokers(id);
         }
         self.check_coop();
         self.resolve_antes();

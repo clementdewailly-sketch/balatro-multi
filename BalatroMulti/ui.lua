@@ -367,9 +367,14 @@ local function settings_panel()
             st.sync_boss and "Chacun attend les autres avant le Boss" or "Chacun va à son rythme",
             "bmulti_toggle_sync", "bmulti_toggle_sync"),
         setting_row("Échanges", st.trades ~= false and "Oui" or "Non", G.C.GREEN,
-            st.trades ~= false and "Jokers et consommables, en boutique" or "Aucun échange de cartes",
+            st.trades ~= false and "Échange 1 contre 1 ou don, toujours avec accord" or "Aucun échange de cartes",
             "bmulti_toggle_trades", "bmulti_toggle_trades"),
     }
+    if st.mode ~= "ffa" then
+        table.insert(rows, #rows, setting_row("Jokers d'équipe", st.team_jokers ~= false and "Oui" or "Non", G.C.GREEN,
+            st.team_jokers ~= false and "Les jokers des coéquipiers comptent dans ton score" or "Chacun ne compte que ses jokers",
+            "bmulti_toggle_team_jokers", "bmulti_toggle_team_jokers"))
+    end
     if not B.is_host() then
         rows[#rows + 1] = R({ T("Seul l'hôte peut modifier les paramètres", 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
     end
@@ -602,13 +607,66 @@ function ui.open_trade_offer()
             or "Pas de place : utilise ou vends un consommable pour pouvoir accepter", 0.32, G.C.RED) }, { padding = 0.05 })
     end
     contents[#contents + 1] = R({
-        button("Accepter", "bmulti_trade_accept", room and G.C.GREEN or G.C.L_BLACK, 3),
-        button("Refuser", "bmulti_trade_refuse", G.C.RED, 3),
-    }, { padding = 0.08 })
+        button("Proposer une carte en retour", "bmulti_trade_open_pick", G.C.BLUE, 5),
+    }, { padding = 0.06 })
+    contents[#contents + 1] = R({
+        button("Accepter en cadeau", "bmulti_trade_accept", room and G.C.GREEN or G.C.L_BLACK, 3.6),
+        button("Refuser", "bmulti_trade_refuse", G.C.RED, 2.6),
+    }, { padding = 0.06 })
     if #st.offers_in > 1 then
         contents[#contents + 1] = R({ T("+ " .. (#st.offers_in - 1) .. " autre(s) offre(s) en attente", 0.28, G.C.UI.TEXT_INACTIVE) })
     end
     open("trade_offer", contents)
+end
+
+-- Choisir sa carte à proposer en retour.
+function ui.open_trade_pick()
+    local offer = B.state.offers_in and B.state.offers_in[1]
+    if not offer then return G.FUNCS.bmulti_close() end
+    local rows = {}
+    for _, card in ipairs(B.trade.my_cards()) do
+        local func = "bmulti_counter_with_" .. tostring(card.sort_id)
+        G.FUNCS[func] = function()
+            local o = B.state.offers_in[1]
+            if o then B.trade.counter(o, card) end
+            G.FUNCS.bmulti_close()
+        end
+        local kind = B.trade.kind_of(card) == "joker" and "Joker" or "Consommable"
+        rows[#rows + 1] = R({ button(fit(B.trade.card_name(card), 4, 0.45), func, G.C.BLUE, 4.4),
+            C({ T(kind, 0.3, G.C.UI.TEXT_INACTIVE) }, { minw = 1.8 }) })
+    end
+    if #rows == 0 then rows[1] = R({ T("Tu n'as aucune carte à proposer.", 0.34, G.C.UI.TEXT_INACTIVE) }) end
+    open("trade_pick", {
+        title("TA CONTREPARTIE"),
+        R({ T("Contre ", 0.4), T(fit(offer.name, 5, 0.4), 0.4, G.C.GOLD), T(", tu proposes :", 0.4) }, { padding = 0.05 }),
+        panel(rows, 7),
+        R({ T(fit(offer.from_name, 4, 0.3) .. " devra accepter l'échange.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 }),
+    }, "bmulti_trade_open_offer")
+end
+
+-- L'expéditeur voit la contre-offre et accepte (ou non) l'échange 1 contre 1.
+function ui.open_trade_counter()
+    local st = B.state
+    local counter = st.counters_in and st.counters_in[1]
+    if not counter then return G.FUNCS.bmulti_close() end
+    local mine = st.offer_out
+    local room = B.trade.room_for_swap(counter.kind, B.trade.unpack(counter.card), mine and mine.kind)
+    local contents = {
+        title("PROPOSITION D'ÉCHANGE"),
+        R({ T(fit(counter.from_name, 4, 0.42), 0.42, G.C.GOLD), T(" te propose en échange :", 0.42) }, { padding = 0.05 }),
+    }
+    local preview = card_preview(counter.card)
+    contents[#contents + 1] = preview and R({ preview }, { padding = 0.1 }) or R({ T(fit(counter.name, 8, 0.5), 0.5) })
+    contents[#contents + 1] = R({ T(fit(counter.name, 6, 0.4), 0.4, G.C.WHITE),
+        T("   contre ta carte ", 0.36, G.C.UI.TEXT_INACTIVE), T(fit(mine and mine.name or "?", 5, 0.4), 0.4, G.C.GOLD) })
+    if not room then
+        contents[#contents + 1] = R({ T("Pas de place pour cette carte : fais de la place pour accepter", 0.32, G.C.RED) }, { padding = 0.05 })
+    end
+    contents[#contents + 1] = R({
+        button("Accepter l'échange", "bmulti_counter_accept", room and G.C.GREEN or G.C.L_BLACK, 3.8),
+        button("Refuser", "bmulti_counter_refuse", G.C.RED, 2.6),
+    }, { padding = 0.08 })
+    open("trade_counter", contents)
 end
 
 -- ---------- panneau des joueurs en jeu ----------
@@ -626,7 +684,7 @@ end
 local function hud_space()
     local c, d = G.consumeables, G.deck
     if not (c and c.T and d and d.T) then return end
-    return c.T.w, d.T.y - (c.T.y + c.T.h) - 0.5
+    return c.T.w, d.T.y - (c.T.y + c.T.h) - 0.5 - (B.team and B.team.height() or 0)
 end
 
 local function hud_definition(n_players, width)
@@ -648,13 +706,19 @@ local function hud_definition(n_players, width)
     end
     -- Échanges : offre reçue, offre envoyée, carte sélectionnée à envoyer.
     if B.trade and not st.connection_lost then
+        local counter = st.counters_in and st.counters_in[1]
+        if counter then
+            rows[#rows + 1] = R({ small_button(fit("ÉCHANGE : " .. counter.name, inner - 0.2, 0.38), "bmulti_trade_open_counter", G.C.GREEN, inner) })
+        end
         local offer = st.offers_in and st.offers_in[1]
         if offer then
             rows[#rows + 1] = R({ small_button(fit("OFFRE : " .. offer.name, inner - 0.2, 0.38), "bmulti_trade_open_offer", G.C.GREEN, inner) })
         end
-        if st.offer_out then
-            local text = st.offer_out.confirmed and "Accepté : la carte part dès la boutique"
-                or ("Offre à " .. (st.offer_out.to_name or "...") .. " en attente")
+        local pending = st.offer_out or st.counter_out
+        if pending then
+            local text = pending.confirmed and "Accepté : la carte part dès la boutique"
+                or (st.counter_out and ("Contre-offre à " .. (pending.to_name or "...") .. " en attente")
+                or ("Offre à " .. (pending.to_name or "...") .. " en attente"))
             rows[#rows + 1] = R({ T(fit(text, inner, 0.24), 0.24, G.C.GOLD) })
         else
             local card = B.trade.selected()
@@ -687,6 +751,9 @@ local function hud_definition(n_players, width)
             }, { align = "cl", minw = inner - 0.9, padding = 0.03 }),
             pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.28, 0.4),
         }, { padding = 0.03, r = 0.06, colour = G.C.L_BLACK })
+    end
+    if B.team and B.team.count() > 0 then
+        rows[#rows + 1] = R({ T("Jokers d'équipe en jeu : " .. B.team.count(), 0.24, G.C.GREEN) })
     end
     if not st.hud_collapsed and n_players < #list then
         rows[#rows + 1] = R({ T("+ " .. (#list - n_players) .. " autres (TAB)", 0.24, G.C.UI.TEXT_INACTIVE) })
@@ -874,6 +941,7 @@ G.FUNCS.bmulti_wait_hide = function()
 end
 
 G.FUNCS.bmulti_launch_boss = function() B.launch_boss() end
+G.FUNCS.bmulti_toggle_team_jokers = function() B.net.send({ type = "set_team_jokers", on = B.state.team_jokers == false }) end
 G.FUNCS.bmulti_toggle_trades = function() B.net.send({ type = "set_trades", trades = B.state.trades == false }) end
 G.FUNCS.bmulti_trade_open_send = function() ui.open_trade_send() end
 G.FUNCS.bmulti_trade_open_offer = function() ui.open_trade_offer() end
@@ -881,6 +949,18 @@ G.FUNCS.bmulti_trade_accept = function()
     local offer = B.state.offers_in[1]
     if offer then B.trade.answer(offer, true) end
     if #B.state.offers_in > 0 then ui.refresh(ui.open_trade_offer) else G.FUNCS.bmulti_close() end
+end
+G.FUNCS.bmulti_trade_open_pick = function() ui.open_trade_pick() end
+G.FUNCS.bmulti_trade_open_counter = function() ui.open_trade_counter() end
+G.FUNCS.bmulti_counter_accept = function()
+    local c = B.state.counters_in[1]
+    if c then B.trade.answer_counter(c, true) end
+    if #B.state.counters_in > 0 then ui.refresh(ui.open_trade_counter) else G.FUNCS.bmulti_close() end
+end
+G.FUNCS.bmulti_counter_refuse = function()
+    local c = B.state.counters_in[1]
+    if c then B.trade.answer_counter(c, false) end
+    if #B.state.counters_in > 0 then ui.refresh(ui.open_trade_counter) else G.FUNCS.bmulti_close() end
 end
 G.FUNCS.bmulti_trade_refuse = function()
     local offer = B.state.offers_in[1]
