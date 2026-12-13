@@ -235,6 +235,7 @@ local function start_run(msg)
     st.difficulty = msg.difficulty or "normal"
     st.sync_boss = msg.sync_boss ~= false
     st.live, st.boss_go = {}, {}
+    B.trade.reset()
     st.waiting_boss, st.pending_select = nil, nil
     ui.current = nil
     if G.OVERLAY_MENU then G.FUNCS.exit_overlay_menu() end
@@ -335,7 +336,8 @@ end
 local function refresh_ui()
     st.hud_dirty = true
     if not G.OVERLAY_MENU then ui.current = nil return end
-    local screens = { lobby = ui.open_lobby, scores = ui.open_scores, waiting = ui.open_waiting, team_wait = ui.open_team_wait }
+    local screens = { lobby = ui.open_lobby, scores = ui.open_scores, waiting = ui.open_waiting,
+                      team_wait = ui.open_team_wait, trade_offer = ui.open_trade_offer }
     local fn = screens[ui.current]
     if fn then ui.refresh(fn) end
 end
@@ -452,6 +454,7 @@ local function on_message(msg)
     elseif t == "state" then
         st.phase, st.mode, st.lives, st.host = msg.phase, msg.mode, msg.lives, msg.host
         st.difficulty, st.sync_boss = msg.difficulty or "normal", msg.sync_boss ~= false
+        st.trades = msg.trades ~= false
         st.salon = msg.salon
         st.net_state, st.net_detail = msg.net_state, msg.net_detail or ""
         st.players, st.teams = msg.players or {}, msg.teams or {}
@@ -467,11 +470,14 @@ local function on_message(msg)
         boss_go(msg.ante)
     elseif t == "team_boss" then
         B.team_verdict(msg.ante, msg.total)
+    elseif t:sub(1, 6) == "trade_" then
+        B.trade.on_message(msg)
     elseif t == "error" then
         if msg.fatal then
             B.leave()
             ui.open_menu(msg.message)
         else
+            B.trade.on_error()
             B.notify(msg.message, "life_lost")
             refresh_ui()
         end
@@ -499,6 +505,7 @@ function B.tick(dt)
     end
     show_next_notification(dt)
     send_live(dt)
+    if B.trade then B.trade.tick() end
     redraw_throttled(dt)
     ui.update_hud(dt)
 end

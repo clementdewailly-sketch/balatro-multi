@@ -366,6 +366,9 @@ local function settings_panel()
         setting_row("Synchro Boss", st.sync_boss and "Oui" or "Non", G.C.BLUE,
             st.sync_boss and "Chacun attend les autres avant le Boss" or "Chacun va à son rythme",
             "bmulti_toggle_sync", "bmulti_toggle_sync"),
+        setting_row("Échanges", st.trades ~= false and "Oui" or "Non", G.C.GREEN,
+            st.trades ~= false and "Jokers et consommables, en boutique" or "Aucun échange de cartes",
+            "bmulti_toggle_trades", "bmulti_toggle_trades"),
     }
     if not B.is_host() then
         rows[#rows + 1] = R({ T("Seul l'hôte peut modifier les paramètres", 0.28, G.C.UI.TEXT_INACTIVE) }, { padding = 0.06 })
@@ -534,6 +537,80 @@ function ui.open_team_wait()
     })
 end
 
+-- ---------- écrans : échanges ----------
+
+-- Aperçu d'une carte reçue, dessinée par le jeu lui-même (survol = description).
+local function card_preview(packed)
+    local ok, node = pcall(function()
+        local data = B.trade.unpack(packed)
+        if not data then error("carte illisible") end
+        local area = CardArea(0, 0, G.CARD_W * 1.2, G.CARD_H * 1.1, { card_limit = 1, type = "title", highlight_limit = 0 })
+        local card = Card(0, 0, G.CARD_W, G.CARD_H, G.P_CARDS.empty, G.P_CENTERS.c_base)
+        card:load(data)
+        area:emplace(card)
+        return { n = G.UIT.O, config = { object = area } }
+    end)
+    return ok and node or nil
+end
+
+function ui.open_trade_send()
+    local st = B.state
+    local card = B.trade.selected()
+    if not card then return end
+    local name = B.trade.card_name(card)
+    local buttons = {}
+    for _, p in ipairs(sorted_players(false)) do
+        if p.id ~= st.id and p.alive then
+            local func = "bmulti_trade_to_" .. p.id
+            G.FUNCS[func] = function()
+                local c = B.trade.selected()
+                if c then B.trade.offer(c, p.id) end
+                G.FUNCS.bmulti_close()
+            end
+            local colour = st.mode ~= "ffa" and team_colour(p.team) or G.C.BLUE
+            buttons[#buttons + 1] = R({ button(fit(p.name, 3.6, 0.45), func, colour, 4) })
+        end
+    end
+    if #buttons == 0 then
+        buttons[1] = R({ T("Personne ne peut recevoir de carte pour l'instant.", 0.34, G.C.UI.TEXT_INACTIVE) })
+    end
+    local contents = {
+        title("ENVOYER UNE CARTE"),
+        R({ T("Envoyer ", 0.42), T(fit(name, 6, 0.42), 0.42, G.C.GOLD), T(" à :", 0.42) }, { padding = 0.05 }),
+        panel(buttons, 6),
+        R({ T("Le joueur choisi peut accepter ou refuser.", 0.3, G.C.UI.TEXT_INACTIVE) }, { padding = 0.05 }),
+    }
+    open("trade_send", contents)
+end
+
+function ui.open_trade_offer()
+    local st = B.state
+    local offer = st.offers_in and st.offers_in[1]
+    if not offer then return G.FUNCS.bmulti_close() end
+    local data = B.trade.unpack(offer.card)
+    local room = B.trade.has_room(offer.kind, data)
+    local contents = {
+        title("OFFRE D'ÉCHANGE"),
+        R({ T(fit(offer.from_name, 4, 0.42), 0.42, G.C.GOLD), T(" te propose :", 0.42) }, { padding = 0.05 }),
+    }
+    local preview = card_preview(offer.card)
+    contents[#contents + 1] = preview and R({ preview }, { padding = 0.1 })
+        or R({ T(fit(offer.name, 8, 0.5), 0.5, G.C.WHITE) }, { padding = 0.1 })
+    contents[#contents + 1] = R({ T(fit(offer.name, 8, 0.4), 0.4, G.C.WHITE) })
+    if not room then
+        contents[#contents + 1] = R({ T(offer.kind == "joker" and "Pas de place : vends un joker pour pouvoir accepter"
+            or "Pas de place : utilise ou vends un consommable pour pouvoir accepter", 0.32, G.C.RED) }, { padding = 0.05 })
+    end
+    contents[#contents + 1] = R({
+        button("Accepter", "bmulti_trade_accept", room and G.C.GREEN or G.C.L_BLACK, 3),
+        button("Refuser", "bmulti_trade_refuse", G.C.RED, 3),
+    }, { padding = 0.08 })
+    if #st.offers_in > 1 then
+        contents[#contents + 1] = R({ T("+ " .. (#st.offers_in - 1) .. " autre(s) offre(s) en attente", 0.28, G.C.UI.TEXT_INACTIVE) })
+    end
+    open("trade_offer", contents)
+end
+
 -- ---------- panneau des joueurs en jeu ----------
 
 local hud_timer = 0
@@ -568,6 +645,27 @@ local function hud_definition(n_players, width)
         rows[#rows + 1] = R({ small_button("LANCER LE BOSS", "bmulti_launch_boss", G.C.RED, inner) })
     elseif st.waiting_boss and not st.boss_auto then
         rows[#rows + 1] = R({ T("Boss : en attente des autres...", 0.26, G.C.GOLD) })
+    end
+    -- Échanges : offre reçue, offre envoyée, carte sélectionnée à envoyer.
+    if B.trade and not st.connection_lost then
+        local offer = st.offers_in and st.offers_in[1]
+        if offer then
+            rows[#rows + 1] = R({ small_button(fit("OFFRE : " .. offer.name, inner - 0.2, 0.38), "bmulti_trade_open_offer", G.C.GREEN, inner) })
+        end
+        if st.offer_out then
+            local text = st.offer_out.confirmed and "Accepté : la carte part dès la boutique"
+                or ("Offre à " .. (st.offer_out.to_name or "...") .. " en attente")
+            rows[#rows + 1] = R({ T(fit(text, inner, 0.24), 0.24, G.C.GOLD) })
+        else
+            local card = B.trade.selected()
+            local can, why = false, nil
+            if card then can, why = B.trade.can_send(card) end
+            if can then
+                rows[#rows + 1] = R({ small_button(fit("ENVOYER " .. B.trade.card_name(card), inner - 0.2, 0.38), "bmulti_trade_open_send", G.C.ORANGE, inner) })
+            elseif card and why then
+                rows[#rows + 1] = R({ T(fit(why, inner, 0.24), 0.24, G.C.UI.TEXT_INACTIVE) })
+            end
+        end
     end
     if st.flash then
         local lines = {}
@@ -776,6 +874,19 @@ G.FUNCS.bmulti_wait_hide = function()
 end
 
 G.FUNCS.bmulti_launch_boss = function() B.launch_boss() end
+G.FUNCS.bmulti_toggle_trades = function() B.net.send({ type = "set_trades", trades = B.state.trades == false }) end
+G.FUNCS.bmulti_trade_open_send = function() ui.open_trade_send() end
+G.FUNCS.bmulti_trade_open_offer = function() ui.open_trade_offer() end
+G.FUNCS.bmulti_trade_accept = function()
+    local offer = B.state.offers_in[1]
+    if offer then B.trade.answer(offer, true) end
+    if #B.state.offers_in > 0 then ui.refresh(ui.open_trade_offer) else G.FUNCS.bmulti_close() end
+end
+G.FUNCS.bmulti_trade_refuse = function()
+    local offer = B.state.offers_in[1]
+    if offer then B.trade.answer(offer, false) end
+    if #B.state.offers_in > 0 then ui.refresh(ui.open_trade_offer) else G.FUNCS.bmulti_close() end
+end
 G.FUNCS.bmulti_forfeit = function()
     B.state.resume_pending = false
     B.net.send({ type = "game_over" })

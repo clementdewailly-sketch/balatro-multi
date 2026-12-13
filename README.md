@@ -1,4 +1,4 @@
-# Balatro Multi 0.5.0
+# Balatro Multi 0.6.0
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -22,6 +22,11 @@ Tout le monde joue la même seed, chacun avec le deck qu'il a choisi dans le lob
   fini : si le total dépasse la mise du Boss, la manche est gagnée pour tout le monde. Par défaut, tout le monde est
   dans la même équipe (contre le jeu), mais on peut aussi faire plusieurs équipes Coop.
 - Le dernier joueur ou la dernière équipe en vie gagne.
+
+**Échanges** (réglage de l'hôte, activé par défaut) : en boutique ou au choix du blind, clique sur un joker ou un
+consommable, puis sur **ENVOYER** dans le panneau des joueurs, et choisis à qui. Le joueur voit la carte et l'accepte
+(s'il a de la place) ou la refuse. La carte arrive avec tout son état : édition, compteurs, valeurs. Les cartes
+éternelles ne peuvent pas être données. Une carte reçue en plein combat est posée dès le retour en boutique.
 
 **Déconnexion** : un joueur qui perd la connexion garde sa place pendant 3 minutes. En pleine run, le panneau affiche
 un bouton **Reconnecter**. Depuis le menu, il suffit de rejoindre avec le même pseudo, puis de cliquer sur
@@ -99,11 +104,13 @@ Sur le même Wi-Fi, l'adresse IP de l'hôte marche aussi dans **Rejoindre**.
 - Tests : `cargo test`
 - Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-salon`, `--away-grace SECONDES`). Pont vers un salon : `bmulti-server --join CODE --listen 47790`
 - Protocole : TCP, un objet JSON par ligne, avec un champ `type`.
-  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_deck`, `set_mode`, `set_lives`, `set_difficulty`, `set_sync`, `start`, `live`, `boss_ready`, `boss_result`, `blind_lost`, `game_over`
-  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `live`, `boss_go`, `team_boss`, `eliminated`, `game_end`, `error`
+  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_deck`, `set_mode`, `set_lives`, `set_difficulty`, `set_sync`, `set_trades`, `start`, `trade_offer`, `trade_answer`, `trade_give`, `trade_cancel`, `live`, `boss_ready`, `boss_result`, `blind_lost`, `game_over`
+  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `live`, `boss_go`, `team_boss`, `trade_offer`, `trade_sent`, `trade_confirm`, `trade_refused`, `trade_cancelled`, `trade_receive`, `eliminated`, `game_end`, `error`
 
 Police de l'installeur : Pixelify Sans, sous licence SIL Open Font License (`installer/assets/OFL.txt`).
 
 ## À venir
 
+- Jokers partagés en équipe (sur la base des échanges)
+- Mode spectateur
 - Mode difficile avec des jokers plus puissants

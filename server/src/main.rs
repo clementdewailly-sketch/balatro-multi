@@ -21,10 +21,12 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.6.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
-const MAX_LINE: usize = 16 * 1024;
+const MAX_LINE: usize = 64 * 1024;
+/// Taille maximale d'une carte échangée (sauvegarde Balatro).
+const MAX_CARD: usize = 32 * 1024;
 
 /// Decks de base autorisés (clés internes de Balatro).
 const DECKS: &[&str] = &[
@@ -102,6 +104,15 @@ enum ClientMsg {
     SetLives { lives: i32 },
     SetDifficulty { difficulty: String },
     SetSync { sync: bool },
+    SetTrades { trades: bool },
+    /// Proposer une carte à un joueur. `card` : sauvegarde Balatro de la carte (aperçu).
+    TradeOffer { to: u32, kind: String, name: String, card: String },
+    /// Réponse du destinataire.
+    TradeAnswer { id: u32, accept: bool },
+    /// L'expéditeur a retiré la carte de son jeu : on la transmet.
+    TradeGive { id: u32, card: String },
+    /// L'expéditeur n'a plus la carte (vendue, utilisée...).
+    TradeCancel { id: u32 },
     Start,
     BossResult { ante: u32, score: f64 },
     BossReady { ante: u32 },
@@ -110,6 +121,15 @@ enum ClientMsg {
     Live { live: Live },
     GameOver,
     Ping,
+}
+
+/// Une offre d'échange en cours.
+struct Offer {
+    from: u32,
+    to: u32,
+    kind: String,
+    name: String,
+    accepted: bool,
 }
 
 struct Player {
@@ -137,6 +157,10 @@ struct Server {
     difficulty: String,
     /// Tout le monde s'attend avant chaque Boss.
     sync_boss: bool,
+    /// Échanges de cartes autorisés pendant la partie.
+    trades: bool,
+    offers: HashMap<u32, Offer>,
+    next_offer: u32,
     phase: Phase,
     /// ante -> joueurs arrivés devant le Boss
     boss_ready: BTreeMap<u32, HashSet<u32>>,
@@ -170,6 +194,9 @@ impl Server {
             lives: 4,
             difficulty: "normal".into(),
             sync_boss: true,
+            trades: true,
+            offers: HashMap::new(),
+            next_offer: 1,
             phase: Phase::Lobby,
             boss_ready: BTreeMap::new(),
             boss_released: HashSet::new(),
@@ -232,6 +259,7 @@ impl Server {
             "lives": self.lives,
             "difficulty": self.difficulty,
             "sync_boss": self.sync_boss,
+            "trades": self.trades,
             "host": self.host,
             "salon": self.salon,
             "net_state": self.net_state,
@@ -472,6 +500,72 @@ impl Server {
                 self.sync_boss = sync;
                 self.settings_changed();
             }
+            ClientMsg::SetTrades { trades } => {
+                if !is_host || self.phase != Phase::Lobby {
+                    return err(self, "Seul l'hôte peut changer les échanges.");
+                }
+                self.trades = trades;
+                self.settings_changed();
+            }
+            ClientMsg::TradeOffer { to, kind, name, card } => {
+                if self.phase != Phase::InGame || !self.trades {
+                    return err(self, "Les échanges sont désactivés.");
+                }
+                let present = self.present_alive();
+                if to == id || !present.contains(&id) || !present.contains(&to) {
+                    return err(self, "Ce joueur ne peut pas recevoir de carte maintenant.");
+                }
+                if (kind != "joker" && kind != "consumable") || card.len() > MAX_CARD {
+                    return err(self, "Carte invalide.");
+                }
+                if self.offers.values().any(|o| o.from == id && !o.accepted) {
+                    return err(self, "Tu as déjà une offre en attente.");
+                }
+                let offer_id = self.next_offer;
+                self.next_offer += 1;
+                let name = clip(&name, 40);
+                let from_name = self.name_of(id);
+                self.send_to(to, &json!({
+                    "type": "trade_offer", "id": offer_id, "from": id, "from_name": from_name,
+                    "kind": kind, "name": name, "card": card,
+                }));
+                self.send_to(id, &json!({"type": "trade_sent", "id": offer_id, "to_name": self.name_of(to), "name": name}));
+                self.offers.insert(offer_id, Offer { from: id, to, kind, name, accepted: false });
+            }
+            ClientMsg::TradeAnswer { id: offer_id, accept } => {
+                let Some(o) = self.offers.get_mut(&offer_id) else { return };
+                if o.to != id || o.accepted {
+                    return;
+                }
+                let (from, name) = (o.from, o.name.clone());
+                if accept {
+                    o.accepted = true;
+                    self.send_to(from, &json!({"type": "trade_confirm", "id": offer_id, "to_name": self.name_of(id)}));
+                } else {
+                    self.offers.remove(&offer_id);
+                    self.send_to(from, &json!({"type": "trade_refused", "id": offer_id, "by": self.name_of(id), "name": name}));
+                }
+            }
+            ClientMsg::TradeGive { id: offer_id, card } => {
+                let ok = self.offers.get(&offer_id).map(|o| o.from == id && o.accepted).unwrap_or(false);
+                if !ok || card.len() > MAX_CARD {
+                    return;
+                }
+                let o = self.offers.remove(&offer_id).unwrap();
+                let (from_name, to_name) = (self.name_of(id), self.name_of(o.to));
+                self.send_to(o.to, &json!({
+                    "type": "trade_receive", "id": offer_id, "from_name": from_name, "kind": o.kind, "name": o.name, "card": card,
+                }));
+                self.event("info", format!("{from_name} a donné {} à {to_name}", o.name));
+            }
+            ClientMsg::TradeCancel { id: offer_id } => {
+                let Some(o) = self.offers.get(&offer_id) else { return };
+                if o.from != id {
+                    return;
+                }
+                let o = self.offers.remove(&offer_id).unwrap();
+                self.send_to(o.to, &json!({"type": "trade_cancelled", "id": offer_id, "name": o.name, "from_name": self.name_of(id)}));
+            }
             ClientMsg::Start => {
                 if !is_host {
                     return err(self, "Seul l'hôte peut lancer la partie.");
@@ -575,6 +669,7 @@ impl Server {
         self.team_lives.clear();
         self.results.clear();
         self.coop_sent.clear();
+        self.offers.clear();
         self.boss_ready.clear();
         self.boss_released.clear();
         let lives = self.lives;
@@ -613,6 +708,20 @@ impl Server {
 
     /// Appelé après chaque résultat, défaite ou déconnexion.
     fn after_change(&mut self) {
+        // Les offres d'un joueur éliminé ou parti tombent à l'eau.
+        let present = self.present_alive();
+        let dead: Vec<u32> = self
+            .offers
+            .iter()
+            .filter(|(_, o)| !present.contains(&o.from) || !present.contains(&o.to))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in dead {
+            let o = self.offers.remove(&k).unwrap();
+            for who in [o.from, o.to] {
+                self.send_to(who, &json!({"type": "trade_cancelled", "id": k, "name": o.name, "from_name": ""}));
+            }
+        }
         self.check_coop();
         self.resolve_antes();
         self.check_boss_barriers();
@@ -773,6 +882,7 @@ impl Server {
         self.boss_ready.clear();
         self.boss_released.clear();
         self.coop_sent.clear();
+        self.offers.clear();
         self.players.retain(|_, p| p.away.is_none());
         for p in self.players.values_mut() {
             p.ready = false;
