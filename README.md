@@ -1,4 +1,4 @@
-# Balatro Multi 0.7.1
+# Balatro Multi 0.8.0
 
 Mod multijoueur pour Balatro, de 2 à 8 joueurs, en **Chacun pour soi** ou **En équipe**,
 avec une app d'installation et de mise à jour pour Windows, Mac et Linux.
@@ -38,6 +38,12 @@ plein combat est posée au retour en boutique.
 sous le panneau des joueurs et **comptent dans ton score**, comme les tiens. Chacun n'achète, ne vend et ne range que ses
 propres jokers. Leurs effets passifs (taille de main, emplacements…) restent chez leur propriétaire, et ils ne te coûtent
 ni location ni péremption. Ils se mettent à jour en boutique et au choix du blind, jamais en plein calcul de score.
+
+**Spectateur** : dans le tableau des joueurs (TAB en partie, ou le lobby après une élimination), le bouton **Voir**
+affiche le jeu d'un autre joueur : ses jokers, ses consommables, sa main, son score et son argent, mis à jour chaque
+seconde. Un bandeau rouge **SPECTATEUR** rappelle qu'on regarde le jeu de quelqu'un d'autre, et les boutons
+Précédent / Suivant passent d'un joueur à l'autre. Le joueur regardé voit « Regardé par … » dans son panneau. Son
+plateau n'est envoyé que tant que quelqu'un le regarde. En pleine run, regarder un autre joueur met ta partie en pause.
 
 **Déconnexion** : un joueur qui perd la connexion garde sa place pendant 3 minutes. En pleine run, le panneau affiche
 un bouton **Reconnecter**. Depuis le menu, il suffit de rejoindre avec le même pseudo, puis de cliquer sur
@@ -115,12 +121,11 @@ Sur le même Wi-Fi, l'adresse IP de l'hôte marche aussi dans **Rejoindre**.
 - Tests : `cargo test`
 - Serveur à la main : `bmulti-server --port 7777` (options `--allow-solo`, `--exit-when-empty`, `--no-salon`, `--away-grace SECONDES`). Pont vers un salon : `bmulti-server --join CODE --listen 47790`
 - Protocole : TCP, un objet JSON par ligne, avec un champ `type`.
-  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_deck`, `set_mode`, `set_lives`, `set_difficulty`, `set_sync`, `set_trades`, `set_team_jokers`, `start`, `trade_offer`, `trade_answer`, `trade_counter`, `trade_counter_answer`, `trade_give`, `trade_cancel`, `jokers`, `live`, `boss_ready`, `boss_result`, `blind_lost`, `game_over`
-  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `live`, `boss_go`, `team_boss`, `trade_offer`, `trade_sent`, `trade_counter`, `trade_counter_sent`, `trade_confirm`, `trade_refused`, `trade_cancelled`, `trade_receive`, `team_jokers`, `eliminated`, `game_end`, `error`
+  - Jeu → serveur : `hello`, `set_ready`, `set_team`, `set_deck`, `set_mode`, `set_lives`, `set_difficulty`, `set_sync`, `set_trades`, `set_team_jokers`, `start`, `watch`, `board`, `trade_offer`, `trade_answer`, `trade_counter`, `trade_counter_answer`, `trade_give`, `trade_cancel`, `jokers`, `live`, `boss_ready`, `boss_result`, `blind_lost`, `game_over`
+  - Serveur → jeu : `welcome`, `state`, `start`, `event`, `live`, `boss_go`, `team_boss`, `trade_offer`, `trade_sent`, `trade_counter`, `trade_counter_sent`, `trade_confirm`, `trade_refused`, `trade_cancelled`, `trade_receive`, `team_jokers`, `watchers`, `board`, `eliminated`, `game_end`, `error`
 
 Police de l'installeur : Pixelify Sans, sous licence SIL Open Font License (`installer/assets/OFL.txt`).
 
 ## À venir
 
-- Mode spectateur
 - Mode difficile avec des jokers plus puissants

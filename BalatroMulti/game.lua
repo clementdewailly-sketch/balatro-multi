@@ -237,6 +237,7 @@ local function start_run(msg)
     st.live, st.boss_go = {}, {}
     B.trade.reset()
     B.team.reset()
+    B.spectate.reset()
     st.waiting_boss, st.pending_select = nil, nil
     ui.current = nil
     if G.OVERLAY_MENU then G.FUNCS.exit_overlay_menu() end
@@ -339,7 +340,7 @@ local function refresh_ui()
     if not G.OVERLAY_MENU then ui.current = nil return end
     local screens = { lobby = ui.open_lobby, scores = ui.open_scores, waiting = ui.open_waiting,
                       team_wait = ui.open_team_wait, trade_offer = ui.open_trade_offer,
-                      trade_counter = ui.open_trade_counter }
+                      trade_counter = ui.open_trade_counter, spectate = ui.open_spectate }
     local fn = screens[ui.current]
     if fn then ui.refresh(fn) end
 end
@@ -477,6 +478,8 @@ local function on_message(msg)
         B.trade.on_message(msg)
     elseif t == "team_jokers" then
         B.team.on_message(msg)
+    elseif t == "watchers" or t == "board" then
+        B.spectate.on_message(msg)
     elseif t == "error" then
         if msg.fatal then
             B.leave()
@@ -494,6 +497,8 @@ local function on_message(msg)
     elseif t == "eliminated" then
         if st.in_game then force_game_over() end
     elseif t == "game_end" then
+        B.spectate.stop()
+        B.spectate.reset()
         st.in_game = false
         st.waiting_boss, st.coop_wait, st.boss_launchable = nil, nil, false
         st.end_text = msg.text
@@ -512,6 +517,7 @@ function B.tick(dt)
     send_live(dt)
     if B.trade then B.trade.tick() end
     if B.team then B.team.tick(dt) end
+    if B.spectate then B.spectate.tick(dt) end
     redraw_throttled(dt)
     ui.update_hud(dt)
 end

@@ -21,7 +21,7 @@ macro_rules! log {
     }};
 }
 
-const VERSION: &str = "0.7.1";
+const VERSION: &str = "0.8.0";
 const MAX_PLAYERS: usize = 8;
 const MAX_TEAMS: u8 = 4;
 const MAX_LINE: usize = 256 * 1024;
@@ -122,6 +122,10 @@ enum ClientMsg {
     SetTeamJokers { on: bool },
     /// Les jokers du joueur (sauvegardes Balatro), pour ses coéquipiers.
     Jokers { cards: Vec<String> },
+    /// Regarder un joueur (None : arrêter de regarder).
+    Watch { target: Option<u32> },
+    /// Le plateau du joueur (jokers, consommables, main), envoyé quand quelqu'un le regarde.
+    Board { board: Value },
     Start,
     BossResult { ante: u32, score: f64 },
     BossReady { ante: u32 },
@@ -158,6 +162,8 @@ struct Player {
     live: Live,
     /// Ses jokers, partagés avec l'équipe.
     jokers: Vec<String>,
+    /// Le joueur qu'il regarde en spectateur.
+    watching: Option<u32>,
     /// Déconnecté pendant la partie : il peut revenir avec le même pseudo.
     away: Option<Instant>,
     tx: UnboundedSender<String>,
@@ -376,7 +382,7 @@ impl Server {
             id,
             Player {
                 id, name: clean.clone(), team, deck: "b_red".into(), ready: false,
-                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), jokers: Vec::new(), away: None, tx,
+                lives: 0, alive: false, ante: 0, last_score: 0.0, live: Live::default(), jokers: Vec::new(), watching: None, away: None, tx,
             },
         );
         if self.host.is_none() {
@@ -396,10 +402,13 @@ impl Server {
             return;
         }
         let name = p.name.clone();
+        let watched = p.watching;
         log!("[lobby] {name} est parti");
         if self.phase == Phase::InGame {
             // On garde sa place un moment : il ne bloque personne en attendant.
-            self.players.get_mut(&id).unwrap().away = Some(Instant::now());
+            let p = self.players.get_mut(&id).unwrap();
+            p.away = Some(Instant::now());
+            p.watching = None;
             let secs = away_grace();
             let delay = if secs >= 120 { format!("{} minutes", secs / 60) } else { format!("{secs} secondes") };
             self.event("eliminated", format!("{name} s'est déconnecté : il a {delay} pour revenir"));
@@ -412,6 +421,9 @@ impl Server {
             if let Some(h) = self.host {
                 self.event("info", format!("{} est maintenant l'hôte", self.name_of(h)));
             }
+        }
+        if let Some(t) = watched {
+            self.notify_watchers(t);
         }
         if self.phase == Phase::InGame {
             self.after_change();
@@ -641,6 +653,31 @@ impl Server {
                 self.team_jokers = on;
                 self.settings_changed();
             }
+            ClientMsg::Watch { target } => {
+                if self.phase != Phase::InGame {
+                    return;
+                }
+                let target = target.filter(|t| *t != id && self.players.contains_key(t));
+                let old = self.players.get(&id).and_then(|p| p.watching);
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.watching = target;
+                }
+                for t in [old, target].into_iter().flatten() {
+                    self.notify_watchers(t);
+                }
+            }
+            ClientMsg::Board { board } => {
+                if self.phase != Phase::InGame {
+                    return;
+                }
+                let name = self.name_of(id);
+                let msg = json!({"type": "board", "id": id, "name": name, "board": board}).to_string();
+                for p in self.players.values() {
+                    if p.watching == Some(id) && p.away.is_none() {
+                        let _ = p.tx.send(msg.clone());
+                    }
+                }
+            }
             ClientMsg::Jokers { cards } => {
                 if self.phase != Phase::InGame || self.mode == Mode::Ffa || !self.team_jokers {
                     return;
@@ -805,6 +842,17 @@ impl Server {
         for who in [o.from, o.to] {
             self.send_to(who, &json!({"type": "trade_cancelled", "id": offer_id, "name": o.name}));
         }
+    }
+
+    /// Dit à un joueur qui le regarde (il envoie son plateau seulement s'il y a quelqu'un).
+    fn notify_watchers(&self, target: u32) {
+        let names: Vec<String> = self
+            .players
+            .values()
+            .filter(|p| p.watching == Some(target) && p.away.is_none())
+            .map(|p| p.name.clone())
+            .collect();
+        self.send_to(target, &json!({"type": "watchers", "names": names}));
     }
 
     /// Envoie les jokers d'un joueur à ses coéquipiers présents.
@@ -1019,6 +1067,7 @@ impl Server {
         self.players.retain(|_, p| p.away.is_none());
         for p in self.players.values_mut() {
             p.ready = false;
+            p.watching = None;
         }
     }
 }

@@ -33,7 +33,7 @@ local function C(nodes, cfg)
 end
 
 local refreshing = false -- vrai quand on met à jour un écran déjà ouvert
-local compact = 0        -- 0 : complet ; 1 : sans descriptions ni journal ; 2 : aussi sans texte du deck
+local compact = 0        -- 0 : complet ; 1 : sans descriptions des réglages ni journal ; 2 : deck décrit en texte court
 
 local function title(text)
     return R({ { n = G.UIT.O, config = { object = DynaText({
@@ -291,17 +291,26 @@ local function lobby_row(p)
     }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
 end
 
+local function watch_button(p)
+    local st = B.state
+    if p.id == st.id or st.phase ~= "in_game" then return C({}, { minw = 1.1 }) end
+    local func = "bmulti_watch_" .. p.id
+    G.FUNCS[func] = function() B.spectate.watch(p.id) end
+    return small_button("Voir", func, G.C.BLUE, 1)
+end
+
 local function score_row(p)
     local l = B.state.live[p.id] or {}
     local text, colour = live_text(p)
     return R({
+        watch_button(p),
         team_badge(p),
         name_cell(p, 0.38, 2.8),
         pill(tostring(p.lives), p.alive and G.C.RED or G.C.L_BLACK, 0.34, 0.5),
-        C({ T(text, 0.34, colour) }, { align = "cl", minw = 6.2, padding = 0.05 }),
+        C({ T(fit(text, 5.6, 0.34), 0.34, colour) }, { align = "cl", minw = 5.6, padding = 0.05 }),
         C({ T(l.hands and ("Mains " .. l.hands .. "  Déf. " .. l.discards) or "", 0.3, G.C.CHIPS) }, { minw = 2.4 }),
         C({ T(l.dollars and ("$" .. fmt(l.dollars)) or "", 0.32, G.C.MONEY or G.C.GOLD) }, { minw = 1.0 }),
-        C({ T("Dernier Boss " .. fmt(p.last_score), 0.3, G.C.UI.TEXT_INACTIVE) }, { align = "cl", minw = 3.2 }),
+        C({ T("Boss " .. fmt(p.last_score), 0.3, G.C.UI.TEXT_INACTIVE) }, { align = "cl", minw = 2.6 }),
     }, { padding = 0.04, r = 0.08, colour = G.C.L_BLACK })
 end
 
@@ -315,7 +324,7 @@ end
 local function score_table()
     local rows = {}
     for _, p in ipairs(sorted_players(true)) do rows[#rows + 1] = score_row(p) end
-    return list_panel("JOUEURS  -  le plus petit score au Boss perd une vie", rows, 19)
+    return list_panel("JOUEURS  -  Voir : regarder son jeu en spectateur", rows, 18)
 end
 
 -- Les 3 derniers événements, coupés pour que la fenêtre ne s'élargisse jamais.
@@ -343,6 +352,14 @@ end
 
 -- Description du deck : le texte du jeu lui-même (dans la langue du joueur), sinon un résumé en français.
 local function deck_description(key)
+    if compact >= 2 then
+        -- Version courte (une ou deux lignes) quand la place manque.
+        local rows = {}
+        for _, line in ipairs(wrap(B.deck_info(key).desc, 8, 0.3)) do
+            rows[#rows + 1] = R({ T(line, 0.3, G.C.UI.TEXT_LIGHT) })
+        end
+        return R({ C(rows, { padding = 0.04 }) })
+    end
     local ok, node = pcall(function()
         local center = G.P_CENTERS[key]
         -- On montre l'effet même si le deck n'est pas encore débloqué sur ce profil.
@@ -368,7 +385,7 @@ local function deck_panel(me)
             small_button(">", "bmulti_deck_next", G.C.BLUE),
         }, { padding = 0.02 }),
     }
-    if compact < 2 then rows[#rows + 1] = deck_description(key) end
+    rows[#rows + 1] = deck_description(key) -- toujours affichée : c'est elle qui aide à choisir
     return panel(rows, 8.6)
 end
 
@@ -695,6 +712,72 @@ function ui.open_trade_counter()
     open("trade_counter", contents)
 end
 
+-- ---------- écran : spectateur ----------
+
+-- Une rangée de cartes dessinées par le jeu (survol = description).
+local function cards_node(list, scale, width)
+    if not list or #list == 0 then
+        return R({ T("(aucune)", 0.3, G.C.UI.TEXT_INACTIVE) }, { minh = 0.6 })
+    end
+    local ok, node = pcall(function()
+        local area = CardArea(0, 0, width, G.CARD_H * scale, {
+            card_limit = #list, type = "title", highlight_limit = 0, card_w = G.CARD_W * scale,
+        })
+        for _, packed in ipairs(list) do
+            local data = B.trade.unpack(packed)
+            if data then
+                pcall(function()
+                    local card = Card(0, 0, G.CARD_W * scale, G.CARD_H * scale, G.P_CARDS.empty, G.P_CENTERS.c_base)
+                    card:load(data)
+                    card.T.w, card.T.h = G.CARD_W * scale, G.CARD_H * scale
+                    area:emplace(card)
+                end)
+            end
+        end
+        return { n = G.UIT.O, config = { object = area } }
+    end)
+    if ok then return R({ node }) end
+    return R({ T(#list .. " carte(s)", 0.3, G.C.UI.TEXT_INACTIVE) })
+end
+
+function ui.open_spectate()
+    local st = B.state
+    local p
+    for _, x in ipairs(st.players) do
+        if x.id == st.watching then p = x end
+    end
+    if not p then return G.FUNCS.bmulti_spectate_stop() end
+    local l = st.live[p.id] or {}
+    local b = st.boards[p.id]
+    local text, colour = live_text(p)
+    local contents = {
+        -- Bandeau bien visible : on regarde le jeu de quelqu'un d'autre.
+        R({ C({ R({ T("SPECTATEUR", 0.55, G.C.WHITE) }) }, { colour = G.C.RED, r = 0.1, padding = 0.08 }),
+            C({ R({ T("  Tu regardes ", 0.45, G.C.UI.TEXT_LIGHT), T(fit(p.name, 4, 0.5), 0.5, G.C.GOLD) }) }) }, { padding = 0.06 }),
+        R({ T(text, 0.36, colour) }),
+        R({ T(string.format("Vies %d    Mains %s    Défausses %s    $%s    Deck %s", p.lives or 0, tostring(l.hands or "?"),
+            tostring(l.discards or "?"), l.dollars and fmt(l.dollars) or "?", b and tostring(b.deck) or "?"), 0.32, G.C.UI.TEXT_INACTIVE) }),
+    }
+    if not b then
+        contents[#contents + 1] = panel({ R({ T("En attente de son plateau...", 0.38, G.C.UI.TEXT_INACTIVE) }, { padding = 0.2 }) }, 14)
+    else
+        contents[#contents + 1] = panel({
+            R({ T(string.format("JOKERS  %d/%d", #b.jokers, b.joker_limit or 5), 0.34, G.C.GOLD) }),
+            cards_node(b.jokers, 0.6, 13),
+            R({ T(string.format("CONSOMMABLES  %d/%d", #b.consumables, b.consumable_limit or 2), 0.34, G.C.GOLD) }),
+            cards_node(b.consumables, 0.5, 6),
+            R({ T("MAIN  " .. #b.hand, 0.34, G.C.GOLD) }),
+            cards_node(b.hand, 0.55, 13),
+        }, 14)
+    end
+    contents[#contents + 1] = R({
+        button("< Précédent", "bmulti_spectate_prev", G.C.BLUE, 2.6),
+        button("Arrêter de regarder", "bmulti_spectate_stop", G.C.RED, 3.6),
+        button("Suivant >", "bmulti_spectate_next", G.C.BLUE, 2.6),
+    }, { padding = 0.06 })
+    open("spectate", contents, "bmulti_spectate_stop")
+end
+
 -- ---------- panneau des joueurs en jeu ----------
 
 local hud_timer = 0
@@ -729,6 +812,11 @@ local function hud_definition(n_players, width)
         rows[#rows + 1] = R({ small_button("LANCER LE BOSS", "bmulti_launch_boss", G.C.RED, inner) })
     elseif st.waiting_boss and not st.boss_auto then
         rows[#rows + 1] = R({ T("Boss : en attente des autres...", 0.26, G.C.GOLD) })
+    end
+    -- Indicateur : quelqu'un regarde notre jeu.
+    if st.watchers and #st.watchers > 0 then
+        rows[#rows + 1] = R({ C({ R({ T(fit("Regardé par " .. table.concat(st.watchers, ", "), inner - 0.2, 0.26), 0.26, G.C.WHITE) }) },
+            { colour = G.C.RED, r = 0.06, padding = 0.04, minw = inner }) })
     end
     -- Échanges : offre reçue, offre envoyée, carte sélectionnée à envoyer.
     if B.trade and not st.connection_lost then
@@ -967,6 +1055,18 @@ G.FUNCS.bmulti_wait_hide = function()
 end
 
 G.FUNCS.bmulti_launch_boss = function() B.launch_boss() end
+G.FUNCS.bmulti_spectate_stop = function()
+    B.spectate.stop()
+    if B.state.in_game and G.STAGE == G.STAGES.RUN then
+        G.FUNCS.bmulti_close()
+    elseif B.net.status == "online" then
+        ui.open_lobby()
+    else
+        G.FUNCS.bmulti_close()
+    end
+end
+G.FUNCS.bmulti_spectate_next = function() B.spectate.cycle(1) end
+G.FUNCS.bmulti_spectate_prev = function() B.spectate.cycle(-1) end
 G.FUNCS.bmulti_toggle_team_jokers = function() B.net.send({ type = "set_team_jokers", on = B.state.team_jokers == false }) end
 G.FUNCS.bmulti_toggle_trades = function() B.net.send({ type = "set_trades", trades = B.state.trades == false }) end
 G.FUNCS.bmulti_trade_open_send = function() ui.open_trade_send() end
